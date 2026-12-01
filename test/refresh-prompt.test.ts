@@ -1,11 +1,19 @@
 import "./isolate.ts";
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { createReadStream } from "node:fs";
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { inspectPrompt, maskPrompt, samplePrompt } from "../src/refresh-prompt.ts";
+import {
+	capturePlaceholderEvidence,
+	createPlaceholderRendererVerifier,
+	inspectPrompt,
+	maskPrompt,
+	samplePrompt,
+} from "../src/refresh-prompt.ts";
 import type { Tmux } from "../src/supervisor.ts";
 
 const canary = "PRIVATE_CANARY_61";
@@ -54,6 +62,172 @@ test("厳密空欄は維持し、属性だけでは候補を肯定せず入力�
 	assert.equal(maskPrompt(ghost, meta, "3.4", 0).reason, "unrecognized-style");
 	assert.equal(maskPrompt(frame(canary), meta, "3.4", 0).state, "typed");
 	assert.equal(maskPrompt(frame(canary), { ...meta, x: 0 }, "3.4", 0).state, "typed");
+});
+
+function placeholderScreen(body: string, width = 80, height = 24) {
+	const divider = "─".repeat(width);
+	const input = `❯\u00a0${body}`;
+	const lines = ["history ❯ draft", ...Array<string>(height - 5).fill(""), divider, input, divider, "status", ""];
+	const plain = lines.join("\n");
+	const padded = [...lines];
+	padded[0] += "   ";
+	padded[height - 3] += "  ";
+	const styled = [...padded];
+	styled[height - 3] = `\x1b[39m❯\u00a0\x1b[2m${body}\x1b[0m  `;
+	return { plain, padded: padded.join("\n"), styled: styled.join("\n"), width, height };
+}
+
+async function placeholderFixture(
+	screen: ReturnType<typeof placeholderScreen>,
+	options: { flags?: string; after?: string; unverified?: boolean; output?: string; timeout?: boolean } = {},
+) {
+	const calls: string[][] = [];
+	const signals: (AbortSignal | undefined)[] = [];
+	const status = `3.4\t10\t$1\t@2\t%3\t20\t${screen.width}\t${screen.height}\t${options.flags ?? `2\t${screen.height - 3}\t1\t0\t1\t0\t0\t0`}\n`;
+	const result = await capturePlaceholderEvidence(
+		async (args, opts) => {
+			calls.push(args);
+			signals.push(opts?.signal);
+			if (args[0] === "display-message")
+				return { ok: true, stdout: calls.length === 1 ? status : (options.after ?? status) };
+			if (options.timeout) return new Promise(() => {});
+			return { ok: true, stdout: options.output ?? (args.includes("-e") ? screen.styled : screen.padded) };
+		},
+		"dle:dle-worker",
+		screen.plain,
+		async () => (options.unverified ? null : { id: "fixture", process: "process-20" }),
+		{ timeoutMs: 30 },
+	);
+	return { result, calls, signals };
+}
+
+test("確認済みの単一行プレースホルダーを画面と属性で照合する", async () => {
+	for (const [body, width, height] of [
+		["/discord-loop-engine:issue-loop", 80, 24],
+		["漢字とひらがな、カタカナ。全角！", 138, 69],
+		["GitHub 上で確認して", 80, 24],
+		["1a 2a 3a", 80, 24],
+		['Try "how does Example.ts work?"', 138, 69],
+	] as const) {
+		const screen = placeholderScreen(body, width, height);
+		const { result, calls } = await placeholderFixture(screen);
+		assert.equal(inspectPrompt(screen.plain).state, "typed");
+		assert.equal(result.kind, "verified");
+		if (result.kind !== "verified") assert.fail();
+		assert.deepEqual(inspectPrompt(screen.plain, result.evidence), {
+			state: "ghost-only",
+			reason: "verified-placeholder",
+		});
+		assert.deepEqual(calls.slice(1, 3), [
+			["capture-pane", "-p", "-N", "-t", "%3"],
+			["capture-pane", "-p", "-N", "-e", "-t", "%3"],
+		]);
+		assert.deepEqual(calls[0], calls[3]);
+		assert.equal(maskPrompt(screen.styled, result.evidence.geometry, "3.4", 0).state, "unknown");
+
+		for (const styled of [
+			screen.padded,
+			screen.styled.replace("\x1b[39m", "\x1b[7m\x1b[39m"),
+			screen.styled.replace("\x1b[2m", "\x1b[90m"),
+			screen.styled.replace("\x1b[2m", "\x1b[4m"),
+			screen.styled.replace("\x1b[2m", `${body[0]}\x1b[2m`).replace(body, body.slice(1)),
+			screen.styled.replace("\x1b[0m  ", " \x1b[0m "),
+			`\x1b[48;5;1m${screen.styled}`,
+			`\x1b[7m${screen.styled}`,
+			`\x1b[2m${screen.styled}`,
+			`\x1b]0;PRIVATE\x07${screen.styled}`,
+			`\x1b[999m${screen.styled}`,
+			screen.styled.replace("status", "changed"),
+		]) {
+			const draft = await placeholderFixture({ ...screen, styled });
+			assert.ok(
+				draft.result.kind !== "verified" || inspectPrompt(screen.plain, draft.result.evidence).state !== "ghost-only",
+			);
+		}
+		for (const flags of [
+			`${body.length + 2}\t${height - 3}\t1\t0\t1\t0\t0\t0`,
+			`2\t${height - 3}\t0\t0\t1\t0\t0\t0`,
+			`2\t${height - 3}\t1\t1\t1\t0\t0\t0`,
+			`2\t${height - 3}\t1\t0\t0\t0\t0\t0`,
+			`2\t${height - 3}\t1\t0\t1\t1\t0\t0`,
+			`2\t${height - 3}\t1\t0\t1\t0\t1\t0`,
+			`2\t${height - 3}\t1\t0\t1\t0\t0\t1`,
+		]) {
+			const f = await placeholderFixture(screen, { flags });
+			assert.ok(f.result.kind !== "verified" || inspectPrompt(screen.plain, f.result.evidence).state !== "ghost-only");
+		}
+	}
+});
+
+test("幅の境界と未知の文字、複数行、履歴を候補として通さない", async () => {
+	for (const body of [
+		"漢".repeat(39),
+		"日本語\u0301",
+		"絵文字😀",
+		"ゼロ\u200b幅",
+		"変換\ufffd中",
+		" 日本語",
+		"日本語 ",
+		"日本\n続き",
+		"   ",
+	]) {
+		const screen = placeholderScreen(body);
+		const { result } = await placeholderFixture(screen);
+		assert.ok(result.kind !== "verified" || inspectPrompt(screen.plain, result.evidence).state !== "ghost-only", body);
+	}
+	const screen = placeholderScreen("漢".repeat(38));
+	const { result } = await placeholderFixture(screen);
+	assert.equal(result.kind, "verified");
+	if (result.kind !== "verified") assert.fail();
+	assert.equal(inspectPrompt(screen.plain, result.evidence).state, "ghost-only");
+	for (const plain of [
+		screen.plain.replace("status", "❯\u00a0draft"),
+		screen.plain.replace("─\n❯", "\n❯"),
+		screen.plain.replace("status\n", ""),
+		screen.plain.replace("history ❯ draft", "history ❯ different"),
+		screen.plain.replace("❯\u00a0", "❯ "),
+	])
+		assert.notEqual(inspectPrompt(plain, result.evidence).state, "ghost-only");
+});
+
+test("属性取得の期限・上限・欠落・差し替えと未確認ビルドを保護する", async () => {
+	const screen = placeholderScreen("ascii");
+	for (const [options, reason] of [
+		[{ timeout: true }, "capture-failed"],
+		[{ output: " ".repeat(65537) }, "capture-failed"],
+		[{ after: "3.4\t10\t$1\t@2\t%4\t20\t80\t24\t2\t21\t1\t0\t1\t0\t0\t0\n" }, "unstable"],
+		[{ flags: "2\t21\t\t0\t1\t0\t0\t0" }, "unstable"],
+		[{ unverified: true }, "unverified-renderer"],
+	] as const) {
+		const f = await placeholderFixture(screen, options);
+		assert.deepEqual(f.result, { kind: "unknown", reason });
+		assert.ok(f.signals.every((signal) => signal?.aborted));
+	}
+});
+
+test("許可は実際の子プロセスの実行ファイルと照合し、ハッシュを待つ間は保護する", async () => {
+	const hash = createHash("sha256");
+	for await (const chunk of createReadStream(process.execPath)) hash.update(chunk);
+	const digest = hash.digest("hex");
+	const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+	try {
+		const parent = String(process.pid);
+		const pid = String(child.pid);
+		assert.equal(await createPlaceholderRendererVerifier()(parent, pid), null);
+		const verify = createPlaceholderRendererVerifier(new Map([[digest, "test-node"]]));
+		assert.equal(await verify(parent, pid), null);
+		await waitUntil(async () => (await verify(parent, pid)) !== null);
+		const verified = await verify(parent, pid);
+		assert.equal(verified?.id, "test-node");
+		assert.deepEqual(await verify(parent, pid), verified);
+		assert.equal(await verify(pid, parent), null);
+		assert.equal(await verify(parent, "99999999"), null);
+	} finally {
+		await new Promise<void>((resolve) => {
+			child.once("exit", () => resolve());
+			child.kill("SIGTERM");
+		});
+	}
 });
 
 test("匿名化は入力欄だけをspanへ変え、会話・OSC・入力・候補・statusを残さない", () => {
@@ -210,6 +384,65 @@ function command(bin: string, args: string[], env = process.env) {
 		execFile(bin, args, { env, timeout: 5000 }, (error, stdout) => (error ? reject(error) : resolve(stdout)));
 	});
 }
+
+test("専用ソケットの tmux 3.4 で起動時に描画した画面を読み取る", { timeout: 10000 }, async () => {
+	const root = await mkdtemp(path.join(os.tmpdir(), "prompt-placeholder-"));
+	const socket = path.join(root, "tmux.sock");
+	const script = path.join(root, "pane.cjs");
+	const run = (args: string[]) => command("tmux", ["-S", socket, ...args]);
+	let pid = 0;
+	try {
+		const divider = "─".repeat(80);
+		const ansi = [
+			`\x1b[?1049h\x1b[21;1H\x1b[36m${divider}`,
+			`\x1b[22;1H\x1b[39m❯\u00a0\x1b[2m確認候補\x1b[0m\x1b[23;1H${divider}`,
+			"\x1b[22;3H",
+		].join("");
+		await writeFile(script, `process.stdout.write(${JSON.stringify(ansi)}); setInterval(() => {}, 1000);`);
+		await run([
+			"-f",
+			"/dev/null",
+			"new-session",
+			"-d",
+			"-s",
+			"fixture",
+			"-x",
+			"80",
+			"-y",
+			"24",
+			process.execPath,
+			script,
+		]);
+		pid = Number(await run(["display-message", "-p", "#{pane_pid}"]));
+		await waitUntil(async () => (await run(["capture-pane", "-p"])).includes("確認候補"));
+		const plain = await run(["capture-pane", "-p"]);
+		const capture = await capturePlaceholderEvidence(
+			async (args) => ({ ok: true, stdout: await run(args) }),
+			"fixture:",
+			plain,
+			async () => ({ id: "fixture", process: String(pid) }),
+		);
+		const version = (await run(["display-message", "-p", "#{version}"])).trim();
+		if (version === "3.4") {
+			assert.equal(capture.kind, "verified");
+			if (capture.kind !== "verified") assert.fail();
+			assert.equal(inspectPrompt(plain, capture.evidence).state, "ghost-only");
+		} else assert.deepEqual(capture, { kind: "unknown", reason: "unverified-renderer" });
+		assert.equal(await run(["capture-pane", "-p"]), plain);
+	} finally {
+		await run(["kill-server"]).catch(() => {});
+		if (pid)
+			await waitUntil(() => {
+				try {
+					process.kill(pid, 0);
+					return false;
+				} catch {
+					return true;
+				}
+			});
+		await rm(root, { recursive: true, force: true });
+	}
+});
 
 test("専用tmuxの実属性をnode CLIから採取し、paneと入力を変えない（独立N=3）", { timeout: 20000 }, async () => {
 	for (let trial = 0; trial < 3; trial++) {
