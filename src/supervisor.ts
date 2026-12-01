@@ -15,7 +15,18 @@ import {
 import { DEFAULT_WORKER_LIMIT, detectLimit, type WorkerLimit } from "./limit.ts";
 import { forcePressure, pressure, type RefreshDecision, type RefreshPressure, type RefreshReason } from "./refresh.ts";
 
-import { strictEmptyPrompt as emptyPrompt, inspectPrompt, type PromptEvidence } from "./refresh-prompt.ts";
+import {
+	capturePlaceholderEvidence,
+	createPlaceholderRendererVerifier,
+	strictEmptyPrompt as emptyPrompt,
+	inspectPrompt,
+	mayHavePlaceholder,
+	type PromptEvidence,
+	type RendererVerifier,
+	type StyledPromptEvidence,
+	samePlaceholder,
+	stillPlaceholderPane,
+} from "./refresh-prompt.ts";
 
 import { withinDirectory } from "./worktrees.ts";
 
@@ -153,10 +164,11 @@ function screenContext(pane: string): { tokens: number | null; left: number | nu
 	};
 }
 
-/** 強制整理の読取だけが期限と中断を渡す。既存の呼出し（引数1つ）の挙動は変えない */
+/** 強制整理・idle 候補の読取では期限と中断を渡す。既存の呼出し（引数1つ）の挙動は変えない */
 export interface TmuxOptions {
 	timeoutMs?: number;
 	signal?: AbortSignal;
+	maxBuffer?: number;
 }
 
 export type Tmux = (args: string[], opts?: TmuxOptions) => Promise<{ ok: boolean; stdout: string; stderr?: string }>;
@@ -171,6 +183,7 @@ export function tmuxRunner(timeoutMs?: number): Tmux {
 					timeout: opts?.timeoutMs ?? timeoutMs,
 					killSignal: "SIGKILL",
 					...(opts?.signal ? { signal: opts.signal } : {}),
+					...(opts?.maxBuffer ? { maxBuffer: opts.maxBuffer } : {}),
 				},
 				(err, stdout, stderr) => resolve({ ok: !err, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") }),
 			);
@@ -333,6 +346,8 @@ export interface SupervisorOptions {
 	onRefreshDecision?: (decision: RefreshDecision) => void;
 	refreshObservationTimeoutMs?: number;
 	diagnosticTmux?: Tmux;
+	/** 合成試験で実行ファイルの照合を差し替える。通常は確認済みビルドの一覧を使う */
+	verifyPlaceholderRenderer?: RendererVerifier;
 	readBoundaryActivity?: (session: ClaudeSession, boundaryId: string) => Promise<BoundaryActivity>;
 	/** 強制整理の安全確認の間隔（ms）・静止確認の待ち（ms）・arm からの絶対期限（ms）。試験で縮める */
 	phasePollMs?: number;
@@ -363,6 +378,16 @@ export interface SupervisorOptions {
 
 /** 診断観測の最小間隔。tick（30秒）より十分小さくしないと、29.9秒間隔のtickで観測が落ちる。 */
 const OBSERVATION_MIN_INTERVAL_MS = 20000;
+
+interface IdlePrompt {
+	prompt: PromptEvidence;
+	placeholder?: StyledPromptEvidence;
+}
+
+interface RefreshPanePin {
+	paneId: string;
+	stillCurrent: () => Promise<boolean>;
+}
 
 export class Supervisor {
 	private wakeObserver?: (send: WakeSend) => void;
@@ -397,6 +422,7 @@ export class Supervisor {
 			onRefreshDecision: () => {},
 			refreshObservationTimeoutMs: 2000,
 			diagnosticTmux: opts.tmux,
+			verifyPlaceholderRenderer: createPlaceholderRendererVerifier(),
 			log: () => {},
 			now: Date.now,
 			promptDelayMs: 5000,
@@ -1108,15 +1134,17 @@ export class Supervisor {
 		pid: string,
 		oldSession: string,
 		before: string,
+		pin?: RefreshPanePin,
 	): Promise<ClaudeSession | null> {
 		// 時刻注入が固定でも必ず上限内で終わるよう、試行回数でポーリングする。
 		const attempts = Math.ceil(this.o.clearConfirmMs / 1000);
 		for (let i = 0; i <= attempts; i++) {
 			if (i > 0) await this.o.wait(Math.min(1000, this.o.clearConfirmMs - (i - 1) * 1000));
+			if (pin && !(await pin.stillCurrent())) return null;
 			const session = await this.o.readSession(pid);
 			if (session && session.sessionId !== oldSession) return session;
 			if (!session) {
-				const pane = await this.o.tmux(["capture-pane", "-p", "-t", this.target(name)]);
+				const pane = await this.o.tmux(["capture-pane", "-p", "-t", pin?.paneId ?? this.target(name)]);
 				// 同じ空プロンプトを再観測しただけでは、会話が消えた証拠にしない。
 				if (
 					pane.ok &&
@@ -1165,13 +1193,8 @@ export class Supervisor {
 	}
 
 	/** codexSince は読むだけ。診断から起点を追加・削除すると通常idleの120分が変わってしまう。 */
-	private async observeCodex(r: RefreshTarget, s: SlotState, d: RefreshDecision) {
-		const result = await this.o.diagnosticTmux([
-			"list-panes",
-			"-a",
-			"-F",
-			"#{window_name}\t#{pane_current_path}\t#{window_id}",
-		]);
+	private async observeCodex(r: RefreshTarget, s: SlotState, d: RefreshDecision, tmux: Tmux) {
+		const result = await tmux(["list-panes", "-a", "-F", "#{window_name}\t#{pane_current_path}\t#{window_id}"]);
 		if (!result.ok) {
 			d.blockers.push("codex-unknown");
 			return;
@@ -1194,7 +1217,36 @@ export class Supervisor {
 		}
 	}
 
-	private async observeRefresh(t: SessionTarget, s: SlotState, d: RefreshDecision) {
+	private inspectIdlePrompt(
+		t: SessionTarget,
+		target: string,
+		plain: string,
+		tmux: Tmux,
+		signal?: AbortSignal,
+	): IdlePrompt | Promise<IdlePrompt> {
+		const prompt = inspectPrompt(plain);
+		// refresh を持つ起動済み target のうち、窓口以外は harness worker だけ。
+		if (
+			prompt.state === "empty" ||
+			!t.refresh ||
+			t.startupError ||
+			t.name === "concierge" ||
+			plain.includes(DEV_CHANNEL_PROMPT) ||
+			!mayHavePlaceholder(plain)
+		)
+			return { prompt };
+		return capturePlaceholderEvidence(tmux, target, plain, this.o.verifyPlaceholderRenderer, { signal }).then(
+			(captured) => {
+				if (captured.kind === "unknown") return { prompt: { state: "unknown", reason: captured.reason } };
+				const inspected = inspectPrompt(plain, captured.evidence);
+				return inspected.state === "ghost-only"
+					? { prompt: inspected, placeholder: captured.evidence }
+					: { prompt: inspected };
+			},
+		);
+	}
+
+	private async observeRefresh(t: SessionTarget, s: SlotState, d: RefreshDecision, signal: AbortSignal) {
 		const r = t.refresh;
 		if (!r) return d;
 		const idleMs = r.idleSeconds * 1000;
@@ -1206,19 +1258,33 @@ export class Supervisor {
 		if (s.lastRefreshAt !== null && d.at - s.lastRefreshAt < r.cooldownMinutes * 60000) d.blockers.push("cooldown");
 		if (d.at - a.lastAt < idleMs) d.blockers.push("activity-recent");
 		// 画面がbusyでも量の読取は続ける。いずれの結果も実clearの許可には流用しない。
-		const pane = await this.o.diagnosticTmux(["capture-pane", "-p", "-t", this.target(t.name)]);
+		const tmux: Tmux = (args, options) =>
+			this.o.diagnosticTmux(args, { ...options, signal: options?.signal ?? signal });
+		const target = this.target(t.name);
+		const pane = await tmux(["capture-pane", "-p", "-t", target]);
+		if (signal.aborted) return d;
 		const screen = pane.ok ? screenContext(pane.stdout) : { tokens: null, left: null };
+		let placeholder: StyledPromptEvidence | undefined;
 		if (!pane.ok) d.blockers.push("capture-unknown");
 		else {
 			d.notObserved = d.notObserved.filter((key) => key !== "screen");
 			if (pane.stdout.includes(WORKING_MARK)) d.blockers.push("screen-working");
 			if (PERMISSION_PROMPTS.some((p) => pane.stdout.includes(p))) d.blockers.push("permission-prompt");
-			const prompt = inspectPrompt(pane.stdout);
+			const observed = await this.inspectIdlePrompt(t, target, pane.stdout, tmux, signal);
+			const { prompt } = observed;
+			placeholder = observed.placeholder;
 			d.promptState = prompt.state;
 			d.promptReason = prompt.reason;
-			if (prompt.state !== "empty") d.blockers.push("input-not-empty");
+			if (prompt.state !== "empty" && prompt.state !== "ghost-only") d.blockers.push("input-not-empty");
 		}
-		const current = await this.session(t.name, d);
+		if (signal.aborted) return d;
+		const current = await this.session(t.name, d, tmux);
+		if (signal.aborted) return d;
+		if (placeholder && current?.pid !== placeholder.pane.pid) {
+			d.promptState = "unknown";
+			d.promptReason = "unstable";
+			d.blockers.push("input-not-empty");
+		}
 		let transcript: TranscriptContext | null = null;
 		if (!current) d.blockers.push("session-unknown");
 		else {
@@ -1247,7 +1313,7 @@ export class Supervisor {
 		// PID/session/cwdが不明なら画面量を別sessionに帰属させない。
 		if (current && path.resolve(current.session.cwd) === path.resolve(r.cwd))
 			Object.assign(d, pressure(r, transcript?.tokens ?? null, screen.tokens, screen.left, a.events));
-		if (r.waitForCodex) await this.observeCodex(r, s, d);
+		if (r.waitForCodex && !signal.aborted) await this.observeCodex(r, s, d, tmux);
 		else d.notObserved = d.notObserved.filter((key) => key !== "codex");
 		d.blockers = [...new Set(d.blockers)];
 		d.notObserved = [...new Set(d.notObserved)];
@@ -1273,13 +1339,17 @@ export class Supervisor {
 		);
 		const unknown = this.emptyObservation(t, at);
 		const snapshot = { ...s, wake: { ...s.wake }, codexSince: new Map(s.codexSince) };
-		const observation = this.observeRefresh(t, snapshot, this.emptyObservation(t, at))
-			.catch(() => unknown)
-			.finally(() => this.observing.delete(t.name));
+		const controller = new AbortController();
 		let timer: ReturnType<typeof setTimeout>;
 		const timeout = new Promise<RefreshDecision>((resolve) => {
-			timer = setTimeout(() => resolve(unknown), this.o.refreshObservationTimeoutMs);
+			timer = setTimeout(() => {
+				resolve(unknown);
+				controller.abort();
+			}, this.o.refreshObservationTimeoutMs);
 		});
+		const observation = this.observeRefresh(t, snapshot, this.emptyObservation(t, at), controller.signal)
+			.catch(() => unknown)
+			.finally(() => this.observing.delete(t.name));
 		const job = Promise.all([Promise.race([observation, timeout]).finally(() => clearTimeout(timer)), completed])
 			.then(([d, actual]) => {
 				if (actual.context) {
@@ -1348,19 +1418,26 @@ export class Supervisor {
 			if (s.lastRefreshAt !== null && now - s.lastRefreshAt < r.cooldownMinutes * 60000) return skip("cooldown");
 			const a = this.o.activity(t.name);
 			if (now - a.lastAt < idleMs) return skip("activity-recent");
-			const pane = await this.o.tmux(["capture-pane", "-p", "-t", this.target(t.name)]);
+			const target = this.target(t.name);
+			const pane = await this.o.tmux(["capture-pane", "-p", "-t", target]);
 			if (!pane.ok) return skip("capture-unknown");
 			if (pane.stdout.includes(WORKING_MARK)) return skip("screen-working");
 			if (PERMISSION_PROMPTS.some((p) => pane.stdout.includes(p))) return skip("permission-prompt");
-			const prompt = inspectPrompt(pane.stdout);
+			const initial = this.inspectIdlePrompt(t, target, pane.stdout, this.o.tmux);
+			const { prompt, placeholder } = initial instanceof Promise ? await initial : initial;
 			detail = { prompt };
-			if (prompt.state !== "empty") return skip("input-not-empty");
+			if (prompt.state !== "empty" && !placeholder) return skip("input-not-empty");
 			const current = await this.session(t.name);
 			if (!current) {
 				this.contextUnknown(t, s, "unreadable");
 				return skip("session-unknown");
 			}
 			detail = { session: current.session.sessionId, prompt };
+			const unstable = () => {
+				if (detail) detail.prompt = { state: "unknown", reason: "unstable" };
+				return skip("input-not-empty");
+			};
+			if (placeholder && current.pid !== placeholder.pane.pid) return unstable();
 			if (current.session.status !== "idle") return skip("session-busy");
 			if (path.resolve(current.session.cwd) !== path.resolve(r.cwd)) return skip("cwd-mismatch");
 			const transcript = await this.o.readTranscript(current.session);
@@ -1397,22 +1474,54 @@ export class Supervisor {
 				return skip("session-unknown");
 			if (latest.session.status !== "idle") return skip("session-busy");
 			if (path.resolve(latest.session.cwd) !== path.resolve(r.cwd)) return skip("cwd-mismatch");
-			const finalPane = await this.o.tmux(["capture-pane", "-p", "-t", this.target(t.name)]);
+			const finalTarget = this.target(t.name);
+			if (placeholder && finalTarget !== target) return unstable();
+			const finalPane = await this.o.tmux(["capture-pane", "-p", "-t", finalTarget]);
 			if (!finalPane.ok) return skip("capture-unknown");
 			if (finalPane.stdout.includes(WORKING_MARK)) return skip("screen-working");
 			if (PERMISSION_PROMPTS.some((p) => finalPane.stdout.includes(p))) return skip("permission-prompt");
-			detail.prompt = inspectPrompt(finalPane.stdout);
-			if (detail.prompt.state !== "empty") return skip("input-not-empty");
-			if (finalPane.stdout !== pane.stdout) {
-				detail.prompt = { state: "unknown", reason: "unstable" };
-				return skip("input-not-empty");
+			const inspected = this.inspectIdlePrompt(t, finalTarget, finalPane.stdout, this.o.tmux);
+			const final = inspected instanceof Promise ? await inspected : inspected;
+			detail.prompt = final.prompt;
+			if (final.prompt.state !== "empty" && !final.placeholder) return skip("input-not-empty");
+			let pin: RefreshPanePin | undefined;
+			if (placeholder && final.placeholder) {
+				const confirmed = final.placeholder;
+				// 属性取得の間の session 更新も候補経路では確認する。
+				const session = await this.o.readSession(confirmed.pane.pid);
+				if (!session || session.sessionId !== latest.session.sessionId) return skip("session-unknown");
+				if (session.status !== "idle") return skip("session-busy");
+				if (path.resolve(session.cwd) !== path.resolve(r.cwd)) return skip("cwd-mismatch");
+				if (
+					session.updatedAt !== latest.session.updatedAt ||
+					session.updatedAt !== current.session.updatedAt ||
+					!samePlaceholder(placeholder, confirmed) ||
+					this.target(t.name) !== target
+				)
+					return unstable();
+				pin = {
+					paneId: confirmed.pane.paneId,
+					stillCurrent: async () =>
+						this.target(t.name) === target &&
+						(await stillPlaceholderPane(this.o.tmux, target, confirmed, this.o.verifyPlaceholderRenderer)),
+				};
 			}
+			if (finalPane.stdout !== pane.stdout || Boolean(placeholder) !== Boolean(final.placeholder)) return unstable();
 			// ファイルや tmux を読む間に入力が届いていたら、古い待機判定では clear しない。
 			if (this.o.now() - this.o.activity(t.name).lastAt < idleMs) return skip("activity-race");
 			// 上の await の間に wakeTick が送信を始めていたら見送る。ここから refreshing を立てるまでは同期（check-and-set）。
 			if (s.wake.sending) return skip("wake-race");
-			if (this.phaseArmed.has(t.name)) return skip("refreshing");
-			const result = await this.performRefresh(t, s, r, current.pid, current.session.sessionId, pane.stdout, reason);
+			if (s.refreshing || this.phaseArmed.has(t.name)) return skip("refreshing");
+			const result = await this.performRefresh(
+				t,
+				s,
+				r,
+				current.pid,
+				current.session.sessionId,
+				pane.stdout,
+				reason,
+				pin,
+			);
 			outcome = result.success;
 			primary = result.success ? "refresh-success" : "refresh-failed";
 		} finally {
@@ -1433,23 +1542,28 @@ export class Supervisor {
 		oldSession: string,
 		before: string,
 		reason: string,
+		pin?: RefreshPanePin,
 	): Promise<RefreshResult> {
 		s.refreshing = true;
 		let result: RefreshResult = { success: false, reason: "clear の成功を確認できませんでした" };
 		this.o.onRefresh(t.name, "start");
 		try {
-			const clear = await this.o.tmux(["send-keys", "-t", this.target(t.name), "-l", "/clear"]);
+			const destination = () => pin?.paneId ?? this.target(t.name);
+			const clear = await this.o.tmux(["send-keys", "-t", destination(), "-l", "/clear"]);
 			if (!clear.ok) throw new Error("/clear を入力できませんでした");
-			const enter = await this.o.tmux(["send-keys", "-t", this.target(t.name), "Enter"]);
+			if (pin && !(await pin.stillCurrent())) throw new Error("整理先の pane が変わりました");
+			const enter = await this.o.tmux(["send-keys", "-t", destination(), "Enter"]);
 			if (!enter.ok) throw new Error("/clear を送信できませんでした");
-			const next = await this.confirmClear(t.name, pid, oldSession, before);
+			const next = await this.confirmClear(t.name, pid, oldSession, before, pin);
 			if (!next) return result;
 			s.transitionSession = next.sessionId;
 			s.unknownSession = null;
 			await this.o.wait(this.o.promptDelayMs);
-			const prompt = await this.o.tmux(["send-keys", "-t", this.target(t.name), "-l", r.prompt]);
+			if (pin && !(await pin.stillCurrent())) throw new Error("整理先の pane が変わりました");
+			const prompt = await this.o.tmux(["send-keys", "-t", destination(), "-l", r.prompt]);
 			if (!prompt.ok) throw new Error("再開プロンプトを入力できませんでした");
-			const resumed = await this.o.tmux(["send-keys", "-t", this.target(t.name), "Enter"]);
+			if (pin && !(await pin.stillCurrent())) throw new Error("整理先の pane が変わりました");
+			const resumed = await this.o.tmux(["send-keys", "-t", destination(), "Enter"]);
 			if (!resumed.ok) throw new Error("再開プロンプトを送信できませんでした");
 			if (r.prompt === WAKE_PROMPT) this.wakeObserver?.({ project: t.name, causes: ["refresh"], decisions: [] });
 			result = { success: true, reason };

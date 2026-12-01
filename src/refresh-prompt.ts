@@ -1,7 +1,9 @@
 // 実機で実入力との識別を確認するまで、薄い文字を空欄として扱わない。
 // 診断は入力欄の構造と数値属性だけを保存し、生captureはメモリから出さない。
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, mkdirSync, openSync, writeFileSync } from "node:fs";
+import { type FileHandle, open, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import type { Tmux } from "./supervisor.ts";
@@ -13,6 +15,8 @@ export type PromptReason =
 	| "unrecognized-layout"
 	| "unrecognized-style"
 	| "unrecognized-control"
+	| "unverified-renderer"
+	| "verified-placeholder"
 	| "unstable"
 	| "capture-failed";
 
@@ -56,8 +60,9 @@ export function strictEmptyPrompt(pane: string): boolean {
 	return (divider < 0 ? below : below.slice(0, divider)).every((line) => !line.trim());
 }
 
-export function inspectPrompt(pane: string): PromptEvidence {
+export function inspectPrompt(pane: string, evidence?: StyledPromptEvidence): PromptEvidence {
 	if (strictEmptyPrompt(pane)) return { state: "empty", reason: "strict-empty" };
+	if (evidence) return inspectPlaceholder(pane, evidence);
 	if (/^\s*❯/m.test(pane) && !pane.includes("\x1b")) return { state: "typed", reason: "real-input" };
 	return { state: "unknown", reason: "unrecognized-layout" };
 }
@@ -69,7 +74,7 @@ interface Cell {
 	attributes: number[];
 }
 
-function styledLines(raw: string): Cell[][] | null {
+function styledLines(raw: string, strict = false): Cell[][] | null {
 	if (Buffer.byteLength(raw) > 65536) return null;
 	const lines: Cell[][] = [[]];
 	let dim = false;
@@ -78,6 +83,7 @@ function styledLines(raw: string): Cell[][] | null {
 	let background: number[] = [];
 	for (let i = 0; i < raw.length; ) {
 		if (raw.startsWith("\x1b]", i)) {
+			if (strict) return null;
 			const rest = raw.slice(i + 2);
 			const bel = rest.indexOf("\x07");
 			const st = rest.indexOf("\x1b\\");
@@ -90,6 +96,7 @@ function styledLines(raw: string): Cell[][] | null {
 		if (raw[i] === "\x1b") {
 			const match = /^\[([\d;]*)m/.exec(raw.slice(i + 1));
 			if (!match || match[0].length > 128) return null;
+			if (strict && /(^;|;;|;$)/.test(match[1] ?? "")) return null;
 			const codes = (match[1] || "0").split(";").map(Number);
 			for (let j = 0; j < codes.length; j++) {
 				const code = codes[j];
@@ -130,10 +137,11 @@ function styledLines(raw: string): Cell[][] | null {
 			i += 1 + match[0].length;
 			continue;
 		}
-		const text = raw[i] ?? "";
-		i++;
+		const point = raw.codePointAt(i) ?? 0;
+		const text = strict ? String.fromCodePoint(point) : (raw[i] ?? "");
+		i += text.length;
 		if (text === "\n") lines.push([]);
-		else if (text.charCodeAt(0) < 32 || text.charCodeAt(0) === 127) return null;
+		else if (point < 32 || point === 127 || (strict && point >= 128 && point <= 159)) return null;
 		else
 			lines.at(-1)?.push({
 				text,
@@ -143,6 +151,377 @@ function styledLines(raw: string): Cell[][] | null {
 			});
 	}
 	return lines;
+}
+
+const CAPTURE_LIMIT = 65536;
+const CAPTURE_TIMEOUT_MS = 2000;
+const PLACEHOLDER_TEXT =
+	/^[\x20-\x7e\u3041-\u3096\u30a1-\u30fa\u30fc\u3400-\u4dbf\u4e00-\u9fff\u3001-\u3002\uff01-\uff60]+$/u;
+const PLACEHOLDER_ROW = /^❯\u00a0(.+)$/u;
+const PANE_FORMAT =
+	"#{version}\t#{pid}\t#{session_id}\t#{window_id}\t#{pane_id}\t#{pane_pid}\t#{pane_width}\t#{pane_height}\t#{cursor_x}\t#{cursor_y}\t#{cursor_flag}\t#{pane_in_mode}\t#{alternate_on}\t#{pane_input_off}\t#{pane_dead}\t#{pane_synchronized}";
+
+interface PaneIdentity {
+	version: string;
+	serverPid: string;
+	sessionId: string;
+	windowId: string;
+	paneId: string;
+	pid: string;
+}
+
+interface PlaceholderPane extends PaneIdentity {
+	geometry: Geometry;
+	cursorVisible: boolean;
+	inMode: boolean;
+	alternate: boolean;
+	inputOff: boolean;
+	dead: boolean;
+	synchronized: boolean;
+}
+
+interface RendererIdentity {
+	id: string;
+	process: string;
+}
+
+export type RendererVerifier = (serverPid: string, panePid: string) => Promise<RendererIdentity | null>;
+
+export interface StyledPromptEvidence {
+	plainWithTrailingSpaces: string;
+	styledWithTrailingSpaces: string;
+	geometry: Geometry;
+	renderer: RendererIdentity;
+	pane: PlaceholderPane;
+}
+
+type EvidenceFailure = "capture-failed" | "unstable" | "unverified-renderer" | "unrecognized-layout";
+type PlaceholderCapture =
+	| { kind: "verified"; evidence: StyledPromptEvidence }
+	| { kind: "unknown"; reason: EvidenceFailure };
+
+function visibleLines(pane: string) {
+	const lines = pane.split("\n");
+	if (lines.at(-1) === "") lines.pop();
+	return lines;
+}
+
+function placeholderBody(lines: string[], width: number, y: number) {
+	const body = PLACEHOLDER_ROW.exec(lines[y] ?? "")?.[1];
+	const divider = "─".repeat(width);
+	if (
+		!body ||
+		body.trim() !== body ||
+		!PLACEHOLDER_TEXT.test(body) ||
+		lines[y - 1] !== divider ||
+		lines[y + 1] !== divider ||
+		lines.findLastIndex((line) => /^\s*❯/.test(line)) !== y
+	)
+		return null;
+	let columns = 2;
+	for (const char of body) columns += char <= "\x7e" ? 1 : 2;
+	return columns < width ? body : null;
+}
+
+export function mayHavePlaceholder(plain: string): boolean {
+	if (Buffer.byteLength(plain) > CAPTURE_LIMIT) return false;
+	const lines = visibleLines(plain);
+	const width = lines.at(-4)?.length ?? 0;
+	return width >= 4 && width <= 1000 && placeholderBody(lines, width, lines.length - 3) !== null;
+}
+
+function inspectPlaceholder(plain: string, evidence: StyledPromptEvidence): PromptEvidence {
+	const unknown = (reason: PromptReason): PromptEvidence => ({ state: "unknown", reason });
+	const { geometry, pane } = evidence;
+	const { width, height, x, y } = geometry;
+	const lines = visibleLines(plain);
+	if (
+		lines.length !== height ||
+		y !== height - 3 ||
+		x !== 2 ||
+		!pane.cursorVisible ||
+		!pane.alternate ||
+		!canInput(pane)
+	)
+		return unknown("unrecognized-layout");
+	const body = placeholderBody(lines, width, y);
+	if (!body) return unknown("unrecognized-layout");
+	const padded = visibleLines(evidence.plainWithTrailingSpaces);
+	if (
+		padded.length !== height ||
+		!lines.every((line, i) => {
+			const longer = padded[i] ?? "";
+			return longer.startsWith(line) && /^ *$/.test(longer.slice(line.length));
+		})
+	)
+		return unknown("unstable");
+	const styled = styledLines(evidence.styledWithTrailingSpaces, true);
+	if (!styled) return unknown("unrecognized-control");
+	if (styled.at(-1)?.length === 0 && evidence.styledWithTrailingSpaces.endsWith("\n")) styled.pop();
+	if (styled.length !== height || !styled.every((line, i) => line.map((cell) => cell.text).join("") === padded[i]))
+		return unknown("unstable");
+	const rawLine = visibleLines(evidence.styledWithTrailingSpaces)[y] ?? "";
+	const neutral = (cell: Cell) => cell.foreground.length === 0 && cell.attributes.length === 0;
+	const input = styled[y] ?? [];
+	if (rawLine === padded[y] && input.every((cell) => neutral(cell) && !cell.dim))
+		return { state: "typed", reason: "real-input" };
+	const expected = `\x1b[39m❯\u00a0\x1b[2m${body}\x1b[0m`;
+	if (!rawLine.startsWith(expected) || !/^ *$/.test(rawLine.slice(expected.length)))
+		return unknown("unrecognized-style");
+	const end = 2 + [...body].length;
+	if (!input.every((cell, i) => neutral(cell) && cell.dim === (i >= 2 && i < end)))
+		return unknown("unrecognized-style");
+	return { state: "ghost-only", reason: "verified-placeholder" };
+}
+
+function parsePlaceholderPane(text: string): PlaceholderPane | null {
+	const values = text.replace(/\n$/, "").split("\t");
+	const [version, serverPid, sessionId, windowId, paneId, pid, w, h, cx, cy, cursor, mode, alternate, off, dead, sync] =
+		values;
+	if (
+		values.length !== 16 ||
+		!/^\d{1,3}\.\d{1,3}[a-z]?$/.test(version ?? "") ||
+		!validPid(serverPid) ||
+		!validPid(pid) ||
+		!sessionId ||
+		!/^\$\d+$/.test(sessionId) ||
+		!windowId ||
+		!/^@\d+$/.test(windowId) ||
+		!paneId ||
+		!/^%\d+$/.test(paneId) ||
+		![w, h, cx, cy].every((n) => /^\d{1,4}$/.test(n ?? "")) ||
+		![cursor, mode, alternate, off, dead, sync].every((n) => n === "0" || n === "1")
+	)
+		return null;
+	const width = Number(w);
+	const height = Number(h);
+	const x = Number(cx);
+	const y = Number(cy);
+	if (width < 1 || width > 1000 || height < 1 || height > 1000 || x >= width || y >= height) return null;
+	return {
+		version: version ?? "",
+		serverPid,
+		sessionId,
+		windowId,
+		paneId,
+		pid,
+		geometry: { width, height, x, y },
+		cursorVisible: cursor === "1",
+		inMode: mode === "1",
+		alternate: alternate === "1",
+		inputOff: off === "1",
+		dead: dead === "1",
+		synchronized: sync === "1",
+	};
+}
+
+function validPid(pid: string | undefined): pid is string {
+	return !!pid && /^[1-9]\d{0,9}$/.test(pid);
+}
+
+function canInput(pane: PlaceholderPane) {
+	return !pane.inMode && !pane.inputOff && !pane.dead && !pane.synchronized;
+}
+
+function samePane(a: PaneIdentity, b: PaneIdentity) {
+	return (
+		a.version === b.version &&
+		a.serverPid === b.serverPid &&
+		a.sessionId === b.sessionId &&
+		a.windowId === b.windowId &&
+		a.paneId === b.paneId &&
+		a.pid === b.pid
+	);
+}
+
+function sameRenderer(a: RendererIdentity, b: RendererIdentity | null) {
+	return b !== null && a.id === b.id && a.process === b.process;
+}
+
+export function samePlaceholder(a: StyledPromptEvidence, b: StyledPromptEvidence) {
+	return (
+		samePane(a.pane, b.pane) &&
+		a.geometry.width === b.geometry.width &&
+		a.geometry.height === b.geometry.height &&
+		a.geometry.x === b.geometry.x &&
+		a.geometry.y === b.geometry.y &&
+		sameRenderer(a.renderer, b.renderer) &&
+		a.plainWithTrailingSpaces === b.plainWithTrailingSpaces &&
+		a.styledWithTrailingSpaces === b.styledWithTrailingSpaces
+	);
+}
+
+async function readWithin<T>(
+	run: Tmux,
+	work: (read: (args: string[]) => Promise<string>, signal: AbortSignal) => Promise<T>,
+	options: { timeoutMs?: number; signal?: AbortSignal } = {},
+): Promise<T | null> {
+	const controller = new AbortController();
+	const timeoutMs = Math.min(CAPTURE_TIMEOUT_MS, options.timeoutMs ?? CAPTURE_TIMEOUT_MS);
+	const signal = controller.signal;
+	const abort = () => controller.abort();
+	const stopped = new Promise<null>((resolve) => signal.addEventListener("abort", () => resolve(null), { once: true }));
+	const timer = setTimeout(abort, timeoutMs);
+	options.signal?.addEventListener("abort", abort, { once: true });
+	if (options.signal?.aborted) abort();
+	try {
+		if (signal.aborted) return null;
+		const read = async (args: string[]) => {
+			if (signal.aborted) throw new Error("capture-failed");
+			const result = await run(args, { signal, timeoutMs, maxBuffer: CAPTURE_LIMIT });
+			if (!result.ok || Buffer.byteLength(result.stdout) > CAPTURE_LIMIT || signal.aborted)
+				throw new Error("capture-failed");
+			return result.stdout;
+		};
+		return await Promise.race([work(read, signal), stopped]);
+	} catch {
+		return null;
+	} finally {
+		clearTimeout(timer);
+		options.signal?.removeEventListener("abort", abort);
+		abort();
+	}
+}
+
+export async function capturePlaceholderEvidence(
+	run: Tmux,
+	target: string,
+	plain: string,
+	verify: RendererVerifier,
+	options?: { timeoutMs?: number; signal?: AbortSignal },
+): Promise<PlaceholderCapture> {
+	if (!mayHavePlaceholder(plain)) return { kind: "unknown", reason: "unrecognized-layout" };
+	const result = await readWithin<PlaceholderCapture>(
+		run,
+		async (read, signal) => {
+			const args = ["display-message", "-p", "-t", target, PANE_FORMAT];
+			const before = await read(args);
+			const pane = parsePlaceholderPane(before);
+			if (!pane) return { kind: "unknown", reason: "unstable" };
+			if (pane.version !== "3.4") return { kind: "unknown", reason: "unverified-renderer" };
+			if (!canInput(pane) || !pane.alternate || !pane.cursorVisible || pane.geometry.x !== 2)
+				return { kind: "unknown", reason: "unrecognized-layout" };
+			const renderer = await verify(pane.serverPid, pane.pid);
+			if (!renderer) return { kind: "unknown", reason: "unverified-renderer" };
+			const plainWithTrailingSpaces = await read(["capture-pane", "-p", "-N", "-t", pane.paneId]);
+			const styledWithTrailingSpaces = await read(["capture-pane", "-p", "-N", "-e", "-t", pane.paneId]);
+			if (before !== (await read(args))) return { kind: "unknown", reason: "unstable" };
+			if (signal.aborted || !sameRenderer(renderer, await verify(pane.serverPid, pane.pid)))
+				return { kind: "unknown", reason: "unstable" };
+			return {
+				kind: "verified",
+				evidence: { pane, geometry: pane.geometry, renderer, plainWithTrailingSpaces, styledWithTrailingSpaces },
+			};
+		},
+		options,
+	);
+	return result ?? { kind: "unknown", reason: "capture-failed" };
+}
+
+export async function stillPlaceholderPane(
+	run: Tmux,
+	target: string,
+	evidence: StyledPromptEvidence,
+	verify: RendererVerifier,
+): Promise<boolean> {
+	return (
+		(await readWithin(run, async (read) => {
+			const pane = parsePlaceholderPane(await read(["display-message", "-p", "-t", target, PANE_FORMAT]));
+			return (
+				pane !== null &&
+				canInput(pane) &&
+				samePane(evidence.pane, pane) &&
+				sameRenderer(evidence.renderer, await verify(pane.serverPid, pane.pid))
+			);
+		})) ?? false
+	);
+}
+
+// H1 の実入力対照と配布元の照合を通過した SHA-256 と描画 ID だけを登録する。
+const VERIFIED_PLACEHOLDER_BUILDS: ReadonlyMap<string, string> = new Map();
+
+async function processStart(pid: string) {
+	const raw = await readFile(`/proc/${pid}/stat`, "utf8");
+	// comm は空白と括弧を含められるので、最後の閉じ括弧の後ろから列を数える。
+	const [state, parent, ...rest] = raw
+		.slice(raw.lastIndexOf(")") + 2)
+		.trimEnd()
+		.split(" ");
+	const start = rest[17];
+	if (!state || state === "Z" || !parent || !start || !/^\d+$/.test(start)) throw new Error("invalid-process");
+	return { parent, start };
+}
+
+async function namespace(pid: string) {
+	const ns = await stat(`/proc/${pid}/ns/pid`, { bigint: true });
+	return `${ns.dev}:${ns.ino}`;
+}
+
+async function fileIdentity(f: FileHandle) {
+	const info = await f.stat({ bigint: true });
+	if (!info.isFile()) throw new Error("invalid-executable");
+	return `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
+}
+
+export function createPlaceholderRendererVerifier(
+	approved: ReadonlyMap<string, string> = VERIFIED_PLACEHOLDER_BUILDS,
+): RendererVerifier {
+	const completed = new Map<string, string | null>();
+	const pending = new Set<string>();
+	const hashExecutable = async (file: FileHandle, key: string) => {
+		try {
+			const hash = createHash("sha256");
+			for await (const chunk of file.createReadStream({ autoClose: false })) hash.update(chunk);
+			if ((await fileIdentity(file)) === key) completed.set(key, approved.get(hash.digest("hex")) ?? null);
+		} catch {
+			/* 読み切れない実行ファイルのハッシュは証拠にしない。 */
+		} finally {
+			await file.close().catch(() => {});
+			pending.delete(key);
+		}
+	};
+	return async (serverPid, panePid) => {
+		if (!approved.size || !validPid(serverPid) || !validPid(panePid)) return null;
+		const proc = `/proc/${panePid}/exe`;
+		let file: FileHandle | undefined;
+		try {
+			const identity = async () => {
+				const [local, server, pane, serverStart, paneStart] = await Promise.all([
+					namespace("self"),
+					namespace(serverPid),
+					namespace(panePid),
+					processStart(serverPid),
+					processStart(panePid),
+				]);
+				if (local !== server || local !== pane || paneStart.parent !== serverPid) throw new Error("unverified-process");
+				return `${local}:${serverStart.start}:${paneStart.start}`;
+			};
+			const before = await identity();
+			file = await open(proc, constants.O_RDONLY);
+			const key = await fileIdentity(file);
+			// exec の差替えも検出するため、保持した fd と現在の実行ファイルを照合する。
+			const current = await open(proc, constants.O_RDONLY);
+			try {
+				if (key !== (await fileIdentity(current)) || before !== (await identity())) return null;
+			} finally {
+				await current.close();
+			}
+			if (completed.has(key)) {
+				const id = completed.get(key);
+				return id ? { id, process: `${before}:${key}` } : null;
+			}
+			if (!pending.has(key)) {
+				pending.add(key);
+				void hashExecutable(file, key);
+				file = undefined;
+			}
+		} catch {
+			return null;
+		} finally {
+			await file?.close().catch(() => {});
+		}
+		return null;
+	};
 }
 
 export function maskPrompt(raw: string, meta: Geometry, version: string, at: number): PromptSample {
