@@ -696,5 +696,292 @@ source "$ROOT/tests/harness/attach.sh" || exit 1
 source "$ROOT/tests/harness/runner.sh" || exit 1
 source "$ROOT/tests/harness/phase-refresh.sh" || exit 1
 
+# --- Issue #99: 同名チェックとマージ判定 --------------------------------------
+merge99_cases() {
+	jq -nc '
+		def url($run): "https://github.com/example/project/actions/runs/" + $run;
+		def job($start; $end; $conclusion; $run):
+			{__typename:"CheckRun", name:"e2e", workflowName:"Local E2E", status:"COMPLETED", conclusion:$conclusion,
+			 startedAt:("2026-11-28T"+$start+"Z"), completedAt:("2026-11-28T"+$end+"Z"), detailsUrl:url($run)};
+		def context($state; $time): {__typename:"StatusContext", context:"e2e", state:$state, startedAt:("2026-11-28T"+$time+"Z")};
+		def pair($id; $input; $ci; $required): {id:$id, input:$input, ci:$ci, required:$required, modes:["ci","required"]};
+		def stop($id; $input; $diagnostic): pair($id; $input; $diagnostic; $diagnostic);
+		def pass($id; $input): pair($id; $input; []; []);
+		def reversed: ., (.id += "-reverse" | .input |= reverse);
+		job("08:51:05";"08:51:05";"CANCELLED";"46127719892") | .detailsUrl += "/job/140925909467" | . as $old
+		| (job("09:41:32";"09:45:34";"SUCCESS";"46127720557") | .detailsUrl += "/job/140937895464") as $new
+		| job("09:40:00";"09:41:02";"CANCELLED";"101") as $a
+		| job("09:41:00";"09:45:00";"SUCCESS";"102") as $b
+		| job("09:00:00";"09:10:00";"FAILURE";"201") as $early
+		| job("09:02:00";"09:12:00";"SUCCESS";"202") as $parallel
+		| job("09:51:00";"09:55:00";"SUCCESS";"103") as $late
+		| job("09:40:00";"09:50:00";"SUCCESS";"101") as $long
+		| ["e2e","時刻不明"] as $time
+		| ["e2e","CANCELLED","重なり","run ID 不明"] as $unknown
+		| "0001-01-01T00:00:00Z" as $zero
+		| (pass("S1-pr1248"; [$old,$new]) | .modes += ["both"] | reversed),
+		  (["FAILURE","CANCELLED"][] as $state
+		   | stop("S2-latest-"+$state; [$old|.conclusion="SUCCESS",$new] ; []) | .input[1].conclusion=$state
+		   | .ci=["e2e",$state] | .required=.ci),
+		  (pass("S3a-touching"; [($a|.completedAt=$b.startedAt),$b]) | reversed),
+		  (pass("S3a-sequential-no-url"; [($a|.completedAt=$b.startedAt|del(.detailsUrl)),($b|del(.detailsUrl))]) | reversed),
+		  (["FAILURE","CANCELLED","NEUTRAL","SUCCESS"][] as $state | (if $state=="SUCCESS" then [] else ["e2e",$state,"逆転"] end) as $why
+		   | pair("S3a-inversion-"+$state; [$long,($b|.conclusion=$state)]; (if $state=="NEUTRAL" then [] else $why end); $why) | reversed),
+		  (stop("S3a-inversion-latest-red"; [($long|.conclusion="FAILURE"),$b]; ["e2e","FAILURE"]) | reversed),
+		  (stop("S3a-inversion-tied"; [$long,($b|.conclusion="FAILURE"),job("09:43:00";"09:50:00";"SUCCESS";"110")]; ["e2e","FAILURE","逆転"]) | reversed),
+		  (["FAILURE","TIMED_OUT","ACTION_REQUIRED","SKIPPED","SUCCESS"][] as $state
+		   | (if $state=="SUCCESS" then [] else ["e2e",$state,"重なり"] end) as $why
+		   | pair("S3a-parallel-"+$state; [($early|.conclusion=$state),$parallel]; (if $state=="SKIPPED" then [] else $why end); $why) | reversed),
+		  (stop("S3a-parallel-same-start"; [$early,($parallel|.startedAt=$early.startedAt)]; ["e2e","FAILURE","重なり"]) | reversed),
+		  (stop("S3a-parallel-earlier-pair"; [$early,$parallel,$late]; ["e2e","FAILURE","重なり"]) | reversed),
+		  (pass("S3a-cancel-other-run"; [$a,$b]) | .modes += ["both"] | reversed),
+		  (pass("S3a-cancel-larger-old-id"; [($a|.detailsUrl=url("999")),$b]) | reversed),
+		  (pass("S3a-cancel-large-ids"; [($a|.detailsUrl=url("9007199254740992")),($b|.detailsUrl=url("9007199254740993"))]) | reversed),
+		  (pass("S3a-cancel-case-url"; [($a|.detailsUrl="https://GITHUB.COM/Example/Project/actions/runs/101"),$b]) | reversed),
+		  (["FAILURE","TIMED_OUT","ACTION_REQUIRED"][] as $state
+		   | stop("S3a-cancel-shape-"+$state; [($a|.conclusion=$state),$b]; ["e2e",$state,"重なり"]) | reversed),
+		  (stop("S3a-cancel-same-run"; [$a,($b|.detailsUrl=$a.detailsUrl+"/job/400")]; ["e2e","CANCELLED","同一 run"]) | reversed),
+		  (stop("S3a-cancel-same-run-sequential"; [$a,($b|.detailsUrl=$a.detailsUrl|.startedAt="2026-11-28T09:42:00Z")]; ["e2e","CANCELLED","同一 run"]) | reversed),
+		  (pass("S3a-failure-same-run-sequential"; [($a|.conclusion="FAILURE"),($b|.detailsUrl=$a.detailsUrl|.startedAt="2026-11-28T09:42:00Z")]) | reversed),
+		  (stop("S3a-cancel-same-old-run"; [$a,$b,($early|.conclusion="SUCCESS"|.detailsUrl=$a.detailsUrl+"/job/401")]; ["e2e","CANCELLED","同一 run"]) | reversed),
+		  ([["missing",null],["null",null],["empty",""],["number",1],["zero",url("0")],["leading-zero",url("0101")],
+		    ["non-numeric",url("bad")],["host",($a.detailsUrl|sub("github.com";"other.example"))],
+		    ["repo",($a.detailsUrl|sub("/project/";"/else/"))],["query","https://github.com/example/project?path=/actions/runs/303"],
+		    ["fragment","https://github.com/example/project#/actions/runs/303"],["path",url("303")+"/extra"],
+		    ["newline",url("303")+"\n"],["userinfo","https://user@github.com/example/project/actions/runs/303"],
+		    ["port","https://github.com:443/example/project/actions/runs/303"],["encoded",url("%33")],
+		    ["space",url("303")+" "],["path-case",($a.detailsUrl|sub("/runs/";"/Runs/"))]][] as [$label,$bad]
+		   | range(2) as $index | [$a,$b] | .[$index] |= (if $label=="missing" then del(.detailsUrl) else .detailsUrl=$bad end)
+		   | stop("S3a-url-"+$label+"-"+($index|tostring); .; $unknown)),
+		  (stop("S3a-tied-unknown"; [$a,$b,($b|del(.detailsUrl))]; $unknown) | reversed),
+		  (stop("S3a-tied-same-run"; [$a,$b,($b|.detailsUrl=$a.detailsUrl)]; ["CANCELLED","同一 run"]) | reversed),
+		  (stop("S3a-overlap-other-unknown"; [$a,$b,($a|.conclusion="SUCCESS"|del(.detailsUrl))]; $unknown) | reversed),
+		  (stop("S3a-invalid-approval-url"; [$a,$b]; $unknown) | .gateUrl="https://github.com/example/project/pull/99#issuecomment-10" | reversed),
+		  (["FAILURE","CANCELLED","NEUTRAL"][] as $state | ["e2e",$state] as $why
+		   | pair("S3a-cancel-latest-"+$state; [$a,($b|.conclusion=$state)]; (if $state=="NEUTRAL" then [] else $why end); $why) | reversed),
+		  (stop("S3a-cancel-tied"; [$a|.completedAt=$b.completedAt]; ["CANCELLED"]) | .input += [$b] | reversed),
+		  (stop("S3a-cancel-newest"; [($a|.completedAt=$long.completedAt),$b]; ["CANCELLED"]) | reversed),
+		  (pass("S3a-cancel-same-start"; [$a,($b|.startedAt=$a.startedAt)]) | reversed),
+		  stop("S3a-cancel-start-zero"; [($a|.startedAt=$zero),$b]; $time),
+		  stop("S3a-cancel-unfinished"; [$a,($b|.status="IN_PROGRESS"|.completedAt=$zero)]; ["pending(IN_PROGRESS)"]),
+		  stop("S3a-cancel-zero-completion"; [$a,($b|.completedAt=$zero)]; ["未完了"]),
+		  stop("S3a-cancel-fallback"; [($a|del(.completedAt)),$b]; $time),
+		  stop("S3a-cancel-workflow-empty"; [($a,$b|.workflowName="")]; ["CANCELLED","ワークフロー名不明"]),
+		  stop("S3a-cancel-workflow-other"; [$a,($b|.workflowName="Release")]; ["Local E2E","CANCELLED"]),
+		  stop("S3a-cancel-context"; [$a,context("SUCCESS";"09:45:00")]; ["Local E2E","CANCELLED"]),
+		  stop("S3b-running-overlap"; [$long,($b|.status="IN_PROGRESS"|.conclusion=""|.completedAt=$zero)]; ["e2e","pending(IN_PROGRESS)"]),
+		  stop("S3b-running-sequential"; [$long,($late|.status="IN_PROGRESS"|.conclusion=""|.completedAt=$zero)]; ["e2e","pending(IN_PROGRESS)"]),
+		  pass("S3b-both-completed"; [$long,$b]),
+		  (["IN_PROGRESS","QUEUED","WAITING","PENDING","REQUESTED"][] as $state
+		   | ($b|.status=$state) as $pending
+		   | stop("S3c-"+$state; [$long,($pending|del(.completedAt)|.conclusion="")]; ["pending("+$state+")"]),
+		     stop("S3c-success-"+$state; [$long,$pending]; ["pending("+$state+")"]),
+		     stop("S5b-mixed-"+$state; [($pending|.workflowName=""|.completedAt=$zero),context("SUCCESS";"10:00:00")]; ["pending("+$state+")"])),
+		  ([["missing",null],["null",null],["empty",""],["unknown","OTHER"],["number",42]][] as [$label,$status]
+		   | stop("S3c-status-"+$label; [($b|if $label=="missing" then del(.status) else .status=$status end)]; ["e2e","未完了"])),
+		  ([["missing",null],["null",null],["empty",""],["zero",$zero]][] as [$label,$start]
+		   | ($b|.status="QUEUED"|.conclusion=""|.completedAt=$zero|if $label=="missing" then del(.startedAt) else .startedAt=$start end) as $queued
+		   | stop("S3d-start-new-"+$label; [$long,$queued]; ["pending(QUEUED)"]),
+		     stop("S3d-start-old-"+$label; [($queued|del(.completedAt)),$late]; ["pending(QUEUED)"])),
+		  stop("S3d-waiting-fraction-zero"; [$long,($b|.status="WAITING"|.startedAt="0001-01-01T00:00:00.000Z"|.completedAt=null|.conclusion="")]; ["pending(WAITING)"]),
+		  stop("S3d-completed-zero"; [($b|.completedAt="0001-01-01T00:00:00.000000000Z")]; ["e2e","未完了"]),
+		  ([["missing",null],["null",null],["empty",""],["zero",$zero],["invalid","bad"],["after","2026-11-28T10:00:00Z"]][] as [$label,$start]
+		   | stop("S3d-completed-start-"+$label; [$long,($b|if $label=="missing" then del(.startedAt) else .startedAt=$start end)]; $time)),
+		  ([["missing",null],["null",null],["empty",""],["invalid",false]][] as [$label,$end]
+		   | ($b|if $label=="missing" then del(.completedAt) else .completedAt=$end end) as $fallback
+		   | stop("S3e-early-"+$label; [$long,$fallback]; $time),
+		     stop("S3e-late-"+$label; [$long,($fallback|.startedAt=$late.startedAt)]; $time)),
+		  stop("S3e-both-fallback"; [($long,$b|del(.completedAt))]; $time),
+		  pass("S3e-single-fallback"; [($b|del(.completedAt))]),
+		  (stop("S4-tied-red"; [$b,($b|.conclusion="FAILURE")]; ["FAILURE"]) | reversed),
+		  pass("S4-tied-green"; [$b,$b]),
+		  pair("S4-tied-neutral"; [$b,($b|.conclusion="NEUTRAL")]; []; ["NEUTRAL"]),
+		  stop("S4-fraction-tie"; [($a|.conclusion="FAILURE"|.completedAt="2026-11-28T09:45:00.1Z"),($b|.completedAt="2026-11-28T09:45:00.100Z")]; ["FAILURE"]),
+		  pass("S4-fraction-order"; [($a|.completedAt="2026-11-28T09:41:00.01Z"|.conclusion="FAILURE"),($b|.startedAt="2026-11-28T09:41:00.02Z"|.completedAt="2026-11-28T09:41:00.1Z")]),
+		  pass("S4-seconds"; [($a|.completedAt="2026-11-28T09:41:00.999999999Z"|.conclusion="FAILURE"),($b|.startedAt="2026-11-28T09:41:01Z"|.completedAt="2026-11-28T09:41:02Z")]),
+		  ([["date","2026-02-30T00:00:00Z"],["precision","2026-11-28T09:45:00.1234567890Z"],["timezone","2026-11-28T09:45:00+00:00"]][] as [$label,$end]
+		   | stop("S4-time-"+$label; [$long,($b|.completedAt=$end)]; $time)),
+		  stop("S5a-older-red"; [($a|.workflowName="CI"|.conclusion="FAILURE"),($b|.workflowName="Release")]; ["e2e","CI","FAILURE"]),
+		  stop("S5a-newer-red"; [($a|.workflowName="CI"|.conclusion="SUCCESS"),($b|.workflowName="Release"|.conclusion="FAILURE")]; ["e2e","Release","FAILURE"]),
+		  pass("S5a-both-green"; [($a|.workflowName="CI"|.conclusion="SUCCESS"),($b|.workflowName="Release")]),
+		  pair("S5a-neutral"; [($a|.workflowName="CI"|.conclusion="NEUTRAL"),($b|.workflowName="Release")]; []; ["e2e","CI","NEUTRAL"]),
+		  stop("S5a-only-one-workflow"; [($old|del(.workflowName)),$new]; ["e2e","CANCELLED"]),
+		  ([["missing",null],["null",null],["empty",""]][] as [$label,$workflow]
+		   | stop("S5a-workflow-"+$label; [($old|if $label=="missing" then del(.workflowName) else .workflowName=$workflow end),($new|.workflowName="")]; ["CANCELLED","ワークフロー名不明"])),
+		  (stop("S5a-key-delimiter"; [($old|.workflowName="CI"|.name="Build:test"),($new|.workflowName="CI:Build"|.name="test")]; ["Build:test","CI","CANCELLED"]) | .name="Build:test"),
+		  (["ci","CI "][] as $workflow | stop("S5a-key-"+($workflow|@uri); [($old|.workflowName="CI"),($new|.workflowName=$workflow)]; ["e2e","CI","CANCELLED"])),
+		  (pair("S5a-workflow-not-name"; [$b]; []; ["Local E2E","未実行"]) | .name="Local E2E"),
+		  pass("S5b-older-context-red"; [context("FAILURE";"09:40:00"),context("SUCCESS";"09:45:00")]),
+		  (["FAILURE","PENDING","EXPECTED"][] as $state
+		   | stop("S5b-context-"+$state; [context("SUCCESS";"09:40:00"),context($state;"09:45:00")]; ["e2e",$state])),
+		  stop("S5b-context-tied"; [context("SUCCESS";"09:45:00"),context("FAILURE";"09:45:00")]; ["FAILURE"]),
+		  stop("S5b-context-no-time"; [context("SUCCESS";"09:45:00"),(context("SUCCESS";"09:40:00")|del(.startedAt))]; $time),
+		  stop("S5b-separate-old-check"; [$old,context("SUCCESS";"09:45:00")]; ["Local E2E","CANCELLED"]),
+		  stop("S5b-separate-old-context"; [context("FAILURE";"09:40:00"),$b]; ["e2e","FAILURE"]),
+		  stop("S5b-mixed-axis"; [($b|.workflowName=""),context("SUCCESS";"09:45:00")]; ["e2e","時刻不明","比較軸"]),
+		  stop("S5b-mixed-start-zero"; [($b|.workflowName=""|.startedAt=$zero|.status="QUEUED"),context("SUCCESS";"10:00:00")]; ["pending(QUEUED)"]),
+		  pair("S6-empty"; []; []; ["e2e","未実行"]),
+		  pair("S6-null"; null; []; ["statusCheckRollup"]),
+		  stop("S6-object"; {}; ["statusCheckRollup"]),
+		  (stop("S6-missing"; []; ["statusCheckRollup"]) | .ciRaw={mergeable:"MERGEABLE"} | .requiredRaw={headRefOid:("a"*40)}),
+		  (["multi","malformed","empty","nonobject"][] as $label
+		   | ({"multi":"{\"mergeable\":\"MERGEABLE\",\"statusCheckRollup\":[]}\n{}", "malformed":"{","empty":"","nonobject":"[]"}[$label]) as $raw
+		   | pair("S6-raw-"+$label; []; ["statusCheckRollup"]; ["違います"])
+		     | .ciRaw=$raw | .requiredRaw=(if $label=="multi" then ({headRefOid:("a"*40),statusCheckRollup:[$b]}|tojson)+"\n{}" else $raw end) | .requiredReason="request-stale"),
+		  ([["nonobject","x"],["type",($b|.__typename="Unknown")],["no-type",($b|del(.__typename))],
+		    ["name",($b|.name="")],["name-type",($b|.name=1)],["no-name",($b|del(.name))],
+		    ["context-name",(context("SUCCESS";"09:40:00")|del(.context)|.name="e2e")],
+		    ["workflow-bool",($b|.workflowName=false)],["workflow-number",($b|.workflowName=2)],
+		    ["workflow-context",(context("SUCCESS";"09:40:00")|.workflowName="CI")]][] as [$label,$bad]
+		   | stop("S6-shape-"+$label; [$bad,$b]; ["statusCheckRollup"])),
+		  ([["missing",null],["null",null],["empty",""],["unknown","OTHER"],["number",42],["wrong-enum","ERROR"]][] as [$label,$state]
+		   | ($a|if $label=="missing" then del(.conclusion) else .conclusion=$state end) as $bad
+		   | stop("S6-conclusion-single-"+$label; [$bad]; ["e2e","判定不能"]),
+		     stop("S6-conclusion-old-"+$label; [$bad,$b]; ["e2e","判定不能"])),
+		  (["SKIPPED","NEUTRAL","",true][] as $state
+		   | stop("S6-context-state-"+($state|tostring); [(context("SUCCESS";"09:40:00")|.state=$state),context("SUCCESS";"09:45:00")]; ["e2e","判定不能"])),
+		  (pair("S6-mergeable-priority"; {}; ["base"]; []) | .modes=["ci"] | .mergeable="CONFLICTING" | .ciReason="mergeable-unconfirmed"),
+		  (pass("S7-pr1248-no-ok"; [$old,$new]) | .modes=["both"] | .earlyReason="request-inactive" | .noOK=true),
+		  (pass("S7-overlap-no-ok"; [$a,$b]) | .modes=["both"] | .earlyReason="request-inactive" | .noOK=true),
+		  (pass("S7-overlap-ng"; [$a,$b]) | .modes=["both"] | .earlyReason="github-ng" | .noOK=true | .ownerBody="NG"),
+		  (pass("S7-overlap-stale"; [$a,$b]) | .modes=["both"] | .earlyReason="request-stale" | .staleHead=true),
+		  (pair("S7-overlap-required-stale"; [$a,$b]; []; ["違います"]) | .modes=["both"] | .requiredReason="request-stale" | .requiredHead=("d"*40)),
+		  (pass("S7-overlap-hook"; [$a,$b]) | .modes=["both"] | .hookFail=true),
+		  (pass("S8-pr1248"; [$old,$new]) | .pr="9" | .modes+=["both"]),
+		  (stop("S8-latest-red"; [$b,($late|.conclusion="FAILURE")]; ["FAILURE"]) | .pr="9"),
+		  (stop("S8-parallel"; [$early,$parallel]; ["FAILURE","重なり"]) | .pr="9"),
+		  (pass("S8-other-run"; [$a,$b]) | .pr="9" | .modes+=["both"]),
+		  (stop("S8-same-run"; [$a,($b|.detailsUrl=$a.detailsUrl)]; ["CANCELLED","同一 run"]) | .pr="9"),
+		  (stop("S8-running"; [$long,($b|.status="IN_PROGRESS"|.completedAt=$zero)]; ["pending(IN_PROGRESS)"]) | .pr="9"),
+		  (stop("S8-other-workflow"; [$early,($parallel|.workflowName="Release")]; ["Local E2E","FAILURE"]) | .pr="9")
+		| .modes[] as $mode | .mode=$mode | del(.modes)'
+}
+
+merge99_case() (
+	local local_case="$1" data="$2" dest diagnostic
+	cd "$local_case" || return 1
+	export HARNESS_CONFIG="$PWD/harness.json" CLAUDE_PROJECT_DIR="$PWD" MEDIA_LOG="$PWD/events"
+	export DLE_HOME="$PWD" DLE_SOCKET="$PWD/none.sock"
+	local mode pr head merge_name required_enabled reason diagnostics ci_views required_views status=0
+	mode="$(jq -r .mode <<<"$data")"
+	pr="$(jq -r '.pr // "5"' <<<"$data")"
+	head="$(jq -r .head "$merge99_base/gh-state.json")"
+	merge_name="$(jq -r '.name // "e2e"' <<<"$data")"
+	required_enabled="$(jq -r '.mode != "ci" or (.ci | length) > 0' <<<"$data")"
+	local -a argv=(3) env99=()
+	if [ "$pr" = 9 ]; then argv+=(--pr 9); fi
+	jq --argjson data "$data" --arg pr "$pr" '
+		.labels -= ["harness:merge-ok"]
+		| .comments[0].html_url = ($data.gateUrl // (.comments[0].html_url | sub("/pull/5#"; "/pull/"+$pr+"#")))
+		| if $data.noOK then .comments |= .[:1] else . end
+		| if $data.ownerBody then .comments += [{id:20, user:{login:"owner"}, body:$data.ownerBody,
+			created_at:"2026-10-27T00:00:11Z", updated_at:"2026-10-27T00:00:11Z", html_url:"approved"}] else . end
+		| if $data.staleHead then .head = ("d"*40) else . end
+		| if $pr == "9" then .prs[$pr] = {head,comments,reviews} | .comments=[] else . end' 		"$merge99_base/gh-state.json" > gh-state.json || return 1
+	cp gh-state.json before.json || return 1
+	jq --argjson required_enabled "$required_enabled" --arg name "$merge_name" --argjson data "$data" '
+		if $required_enabled then .merge.requiredChecks=[$name] else del(.merge) end
+		| .hooks.beforeMerge = (if $data.hookFail then ["false"] else ["echo beforeMerge > hook-marker"] end)' 		"$merge99_base/harness.json" > harness.json || return 1
+	: > events
+	case "$mode" in
+		ci|both)
+			env99+=("CI_ROLLUP=$(jq -c .input <<<"$data")")
+			if jq -e 'has("ciRaw")' <<<"$data" >/dev/null; then
+				env99+=("CI_ROLLUP_RAW=$(jq -r '.ciRaw | if type=="string" then . else tojson end' <<<"$data")")
+			fi
+			;;
+	esac
+	case "$mode" in
+		required|both)
+			env99+=("ROLLUP=$(jq -c .input <<<"$data")")
+			if jq -e 'has("requiredRaw")' <<<"$data" >/dev/null; then
+				env99+=("ROLLUP_RAW=$(jq -r '.requiredRaw | if type=="string" then . else tojson end' <<<"$data")")
+			fi
+			;;
+	esac
+	env99+=("MERGEABLE=$(jq -r '.mergeable // "MERGEABLE"' <<<"$data")" "ROLLUP_HEAD=$(jq -r --arg head "$head" '.requiredHead // $head' <<<"$data")")
+	reason="$(jq -r '
+		if .earlyReason then .earlyReason
+		elif .mode != "required" and (.ci|length)>0 then .ciReason // "ci-not-green"
+		elif (.mode=="required" or .mode=="both") and (.required|length)>0 then .requiredReason // "required-checks-unmet"
+		elif .hookFail then "before-merge-failed" else "" end' <<<"$data")"
+	diagnostics="$(jq -r '
+		if .earlyReason then empty
+		elif .mode != "required" and (.ci|length)>0 then .ci[]
+		elif .mode=="required" or .mode=="both" then .required[]
+		else empty end' <<<"$data")"
+	env "${env99[@]}" "$BIN/harness-merge" "${argv[@]}" >stdout 2>stderr || status=$?
+	printf '%s\n' "$status" >rc
+	cp gh-state.json after.json || return 1
+	if [ -n "${MERGE_TEST_ARTIFACT_DIR:-}" ]; then
+		dest="$MERGE_TEST_ARTIFACT_DIR/$local_case"
+		mkdir -p "$dest" && cp rc stdout stderr events before.json after.json "$dest/" || return 1
+		if [ -f hook-marker ]; then cp hook-marker "$dest/" || return 1
+		else rm -f "$dest/hook-marker" || return 1; fi
+	fi
+
+	ci_views=1
+	required_views=1
+	if [ "$required_enabled" = false ] || [[ "$reason" = ci-not-green || "$reason" = mergeable-unconfirmed ]]; then required_views=0; fi
+	if jq -e 'has("earlyReason")' <<<"$data" >/dev/null; then ci_views=0; required_views=0; fi
+	[ -f stdout ] && [ -f stderr ] && [ -f events ] && [ -s rc ] || return 1
+	jq -es 'all(.[]; (.head | test("^[a-f0-9]{40}$")) and (.labels | type=="array"))' before.json after.json >/dev/null || return 1
+	[ "$(grep -Fxc "ci-view $pr" events)" = "$ci_views" ] &&
+		[ "$(grep -Fxc "rollup-view $pr" events)" = "$required_views" ] || return 1
+	if [ -z "$reason" ]; then
+		[ "$status" = 0 ] && [ -f hook-marker ] && [ "$(cat hook-marker)" = beforeMerge ] &&
+			[ "$(grep -c '^merge ' events)" = 1 ] && grep -Fxq "merge --merge --match-head-commit $head" events &&
+			grep -Fxq "merge-target $pr" events && jq -e '.labels == []' after.json >/dev/null
+	else
+		[ "$status" = 1 ] && [ -s stderr ] && grep -Fq "harness-merge: $reason。" stderr &&
+			[ ! -e hook-marker ] && ! grep -Eq '^(merge |merge-target |label$)' events &&
+			cmp -s before.json after.json && ! grep -Fq '/actions/runs/' stderr || return 1
+		if [ -n "$diagnostics" ]; then
+			while IFS= read -r diagnostic; do grep -Fq -- "$diagnostic" stderr || return 1; done <<< "$diagnostics"
+		fi
+	fi
+)
+
+(
+	export PATH="$ROOT/tests/harness/fixtures/media:$ROOT/tests/harness/fixtures:$PATH"
+	export PHASE_STUB=1 DISCORD_WEBHOOK_URL="https://discord.com/api/webhooks/123/token?thread_id=456"
+	unset CI_BAD CI_ROLLUP CI_ROLLUP_RAW ROLLUP ROLLUP_RAW ROLLUP_HEAD ROLLUP_FAIL GH_FAILURE
+	mkdir -p "$TMP/merge99/base" && cd "$TMP/merge99" || exit 1
+	merge99_base="$PWD/base"
+	export HARNESS_CONFIG="$merge99_base/harness.json" CLAUDE_PROJECT_DIR="$merge99_base"
+	export DLE_HOME="$merge99_base" DLE_SOCKET="$merge99_base/none.sock" MEDIA_LOG="$merge99_base/events" CURL_ARGS="$merge99_base/curl-args"
+	jq -n --arg dir "$merge99_base" 		'{project:"fixture", repo:"example/project", owners:["owner"], worktreeRoot:($dir+"/worktrees"), notify:{envFiles:[], required:false}}' 		>"$HARNESS_CONFIG" || exit 1
+	(cd "$merge99_base" && "$BIN/harness-phase" 3 awaiting-merge --pr 5 --comment "確認依頼") >"$merge99_base/setup.log" 2>&1 ||
+		{ cat "$merge99_base/setup.log" >&2; exit 1; }
+	jq '.comments += [{id:20, user:{login:"owner"}, body:"OK", created_at:"2026-10-27T00:00:11Z",
+		updated_at:"2026-10-27T00:00:11Z", html_url:"approved"}]' "$merge99_base/gh-state.json" >"$merge99_base/approved.json" &&
+		mv "$merge99_base/approved.json" "$merge99_base/gh-state.json" || exit 1
+	merge99_cases > cases.jsonl && [ -s cases.jsonl ] || exit 1
+
+	# 応答と作業領域をケースごとに分離し、少数ずつ並行実行してからまとめて集計する。
+	merge99_wait() {
+		local i
+		for i in "${!pids[@]}"; do
+			if wait "${pids[i]}"; then ok "${cases[i]}"; else
+				ng "${cases[i]}"
+				printf '  rc: %s\n' "$(cat "${cases[i]}/rc" 2>/dev/null)" >&2
+				cat "${cases[i]}/stderr" >&2
+			fi
+		done
+		pids=() cases=()
+	}
+	pids=() cases=()
+	while IFS= read -r data; do
+		case_dir="$(jq -r '.id + "/" + .mode' <<<"$data")"
+		mkdir -p "$case_dir" || exit 1
+		merge99_case "$case_dir" "$data" &
+		pids+=("$!") cases+=("$case_dir")
+		if [ "${#pids[@]}" -ge 8 ]; then merge99_wait; fi
+	done < cases.jsonl
+	merge99_wait
+	printf '%s %s\n' "$pass" "$fail" >counts
+) || exit 1
+read -r pass fail < "$TMP/merge99/counts"
+
 echo "passed: $pass, failed: $fail"
 [ "$fail" -eq 0 ]

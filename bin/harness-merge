@@ -116,17 +116,185 @@ identity() {
 validate || exit 1
 initial="$(identity)"
 
+rollup_snapshot() {
+	jq -ces 'if length == 1 and (.[0] | type) == "object" then .[0] else error("PR snapshot") end' 2>/dev/null
+}
+
+check_rollup() {
+	local required_names="$1" result
+	result="$(jq -c --argjson required "$required_names" --argjson gate_url "$gate_url" --arg pr "$PR" '
+		def workflow:
+			if . == null then "" elif type == "string" then . else error("workflowName") end;
+
+		def host_label: "[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?";
+		def repo_url:
+			"https://(?<host>" + host_label + "(?:\\." + host_label + ")*)/(?<repo>[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+)";
+		def url_parts($suffix):
+			if type == "string" then
+				(capture("\\A" + repo_url + $suffix + "\\z")
+				| select(.repo | split("/")[1] | IN(".", "..") | not)
+				| .host |= ascii_downcase | .repo |= ascii_downcase) // null
+			else null end;
+		def approval_origin:
+			url_parts("/pull/(?<pr>[1-9][0-9]*)#issuecomment-[1-9][0-9]*")
+			| if .pr == $pr then {host, repo} else null end;
+		def run_id($origin):
+			url_parts("/actions/runs/(?<run>[1-9][0-9]*)(?:/job/[1-9][0-9]*)?")
+			| if . != null and {host, repo} == $origin then .run else null end;
+
+		def absent_time: . == null or . == "";
+		def zero_time: if type == "string" then test("\\A0001-01-01T00:00:00(?:\\.0{1,9})?Z\\z") else false end;
+		def timestamp:
+			if type != "string" or zero_time then null
+			else
+				(capture("\\A(?<whole>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:\\.(?<fraction>[0-9]{1,9}))?Z\\z")
+				| (.whole + "Z") as $whole
+				| (try ($whole | fromdateiso8601) catch null) as $seconds
+				# 秒部を UTC に戻し、補正で有効な日付へ変わった入力を排除する。4桁未満の年はゼロを補う。
+				| if $seconds != null and ($seconds | todateiso8601 | ("0000" + .)[-20:]) == $whole then
+					[$seconds, (((.fraction // "") + "000000000")[:9] | tonumber)]
+				  else null end) // null
+			end;
+
+		def normalize($i; $origin):
+			if type != "object" or (.__typename | IN("CheckRun", "StatusContext") | not) then error("check type") else . end
+			| (.__typename == "CheckRun") as $job
+			| (if $job then .name else .context end) as $name
+			| (.workflowName | workflow) as $workflow
+			| if ($name | type != "string" or length == 0) or ($job | not) and $workflow != "" then error("check key") else . end
+			| {key: [$workflow, $name], index: $i,
+			   state: (if $job then .conclusion else .state end),
+			   status: .status,
+			   start: (if $job then .startedAt | timestamp else null end),
+			   at: (if $job and (.completedAt | absent_time | not) then .completedAt else .startedAt end | timestamp),
+			   axis: (if $job | not then "context-created" elif .completedAt | absent_time then "start-fallback" else "completed" end),
+			   zeroCompletion: ($job and (.completedAt | zero_time)),
+			   runId: (if $job then .detailsUrl | run_id($origin) else null end)};
+
+		def blockers:
+			if .axis != "context-created" then
+				(if .status != "COMPLETED" then {kind:"unfinished", state:.status} else empty end),
+				(if .zeroCompletion then {kind:"zero-completion", state:.status} else empty end),
+				(if .status == "COMPLETED" and (.state | IN("ACTION_REQUIRED", "CANCELLED", "FAILURE", "NEUTRAL", "SKIPPED", "STALE", "STARTUP_FAILURE", "SUCCESS", "TIMED_OUT") | not)
+					then {kind:"invalid-state", state} else empty end)
+			elif .state | IN("ERROR", "EXPECTED", "FAILURE", "PENDING", "SUCCESS") | not then
+				{kind:"invalid-state", state}
+			else empty end;
+
+		def time_blockers:
+			if length <= 1 then empty
+			elif (map(.axis == "context-created") | unique | length) > 1 then {kind:"mixed-time-axis"}
+			else
+				.[] | if .axis == "start-fallback" or .at == null or
+					(.axis == "completed" and (.start == null or .start > .at)) then {kind:"time-unknown", state}
+				else empty end
+			end;
+		def overlaps($a; $b):
+			($a.start <= $b.start and $a.at > $b.start) or ($b.start <= $a.start and $b.at > $a.start);
+		def guarded($group; $latest; $first_start):
+			. as $a
+			| [$group[] | select(.index != $a.index)] as $peers
+			| [$peers[] | select(overlaps($a; .))] as $overlap
+			| ($overlap | length > 0) as $overlapping
+			| ($a.start > $first_start) as $reversed
+			| ($a.state == "CANCELLED") as $cancelled
+			| ($cancelled and $a.runId != null and any($peers[]; .runId == $a.runId)) as $same_run
+			| ($a.runId == null or any(($latest[], $overlap[]); .runId == null)) as $unknown_run
+			| if $cancelled and $overlapping and $a.key[0] != "" and (($reversed or $same_run or $unknown_run) | not) then
+				# 同一 run の別候補がなく、最新・重なり相手の run ID が全て既知の場合だけ旧取消を除外する。
+				empty
+			  else
+				.reasons = [
+					if $reversed then "開始順の逆転" else empty end,
+					if $overlapping then "実行時間の重なり" else empty end,
+					if $same_run then "同一 run" else empty end,
+					if $cancelled and $overlapping and $unknown_run then "run ID 不明" else empty end,
+					if $a.key[0] == "" then "ワークフロー名不明" else empty end
+				] | select(.reasons | length > 0)
+			  end;
+
+		def select_group:
+			. as $group
+			| {key: .[0].key, blockers: ([.[] | blockers]), latest: [], guarded: []}
+			| if (.blockers | length) > 0 then .
+			  elif ($group | length) == 1 then .latest = $group
+			  else .blockers = [$group | time_blockers]
+			  | if (.blockers | length) > 0 then .
+			    else ($group | map(.at) | max) as $max_time
+			    | .latest = [$group[] | select(.at == $max_time)]
+			    | if .latest[0].axis == "context-created" then .
+			      else .latest as $latest | ($latest | map(.start) | min) as $first_start
+			      | .guarded = [$group[] | select(.at < $max_time) | guarded($group; $latest; $first_start)]
+			      end
+			    end
+			  end;
+
+		def state_label:
+			if type == "string" and length > 0 then .
+			elif type == "number" or type == "boolean" then tostring
+			else "不明" end;
+		def pending:
+			if IN("IN_PROGRESS", "QUEUED", "WAITING", "PENDING", "REQUESTED") then "pending(\(.))" else state_label end;
+		def blocker_label:
+			(.state | state_label) as $state
+			| if .kind == "unfinished" then "\(.state | pending)（未完了）"
+			  elif .kind == "zero-completion" then "\($state)（完了時刻がゼロのため未完了）"
+			  elif .kind == "mixed-time-axis" then "時刻不明（比較軸が混在）"
+			  elif .kind == "time-unknown" then "\($state)（時刻不明）"
+			  else "\($state)（状態を判定不能）" end;
+		def bad_line($green):
+			([.blockers[] | blocker_label] +
+			 [(.latest[], .guarded[]) | select(.state as $state | $green | index($state) == null)
+			 | (.state | pending) + (if .reasons then "（\(.reasons | join("・"))）" else "" end)]
+			| unique) as $bad
+			| select($bad | length > 0)
+			| .key as [$workflow, $name]
+			| "  - " + $name + (if $workflow == "" then "" else " [\($workflow)]" end) + ": " + ($bad | join(", "));
+		def rollup:
+			if has("statusCheckRollup") | not then error("missing rollup") else .statusCheckRollup end
+			| if type == "array" then .
+			  elif . == null and ($required | length) == 0 then []
+			  else error("rollup type") end;
+
+		($gate_url | approval_origin) as $origin
+		| rollup | to_entries | map(.key as $index | .value | normalize($index; $origin))
+		| group_by(.key) | map(select_group) as $groups
+		| (if ($required | length) == 0 then [$groups[] | bad_line(["SUCCESS", "NEUTRAL", "SKIPPED"])]
+		   else [$required[] as $name | [$groups[] | select(.key[1] == $name)] as $matching
+		         | if ($matching | length) == 0 then "  - \($name): 未実行（statusCheckRollup に見つかりません）"
+		           else $matching[] | bad_line(["SUCCESS"]) end] end) as $lines
+		| {ok: ($lines | length == 0), lines: $lines}
+	' 2>/dev/null)" || return 1
+	jq -ces '
+		if length == 1 and (.[0] | type == "object" and (.ok | type == "boolean") and
+			(.lines | type == "array" and all(.[]; type == "string"))) then .[0]
+		else error("check result") end' <<<"$result" 2>/dev/null
+}
+
+check_lines() {
+	if [ -n "$1" ]; then jq -r '.lines[]' <<<"$1" >&2
+	else echo "  - statusCheckRollup を判定できませんでした" >&2
+	fi
+}
+
 state="$(gh pr view "$PR" --json mergeable,mergeStateStatus,statusCheckRollup)" || { reject approval-unavailable || true; exit 1; }
-mergeable="$(printf '%s' "$state" | jq -r .mergeable)"
-bad_checks="$(printf '%s' "$state" | jq -r '[.statusCheckRollup[]? | select((.conclusion // .state) as $c | ($c != "SUCCESS" and $c != "NEUTRAL" and $c != "SKIPPED"))] | map(.name // .context) | join(", ")')"
-if [ "$mergeable" != "MERGEABLE" ]; then
+if ! state="$(rollup_snapshot <<<"$state")"; then
+	reject ci-not-green || true
+	check_lines ""
+	exit 1
+fi
+if ! jq -e '.mergeable == "MERGEABLE"' <<<"$state" >/dev/null; then
+	mergeable="$(jq -r .mergeable <<<"$state")"
 	reject mergeable-unconfirmed || true
 	echo "harness-merge: PR #$PR の未処理承認と待ち理由を記録し、base を取り込んで必要な修正後は再依頼してください（$mergeable）" >&2
 	exit 1
 fi
-if [ -n "$bad_checks" ]; then
+gate_url="$(jq -c '.gate.commentUrl' <<<"$initial")"
+ci_result="$(check_rollup '[]' <<<"$state")" || ci_result=""
+if [ -z "$ci_result" ] || ! jq -e '.ok == true' <<<"$ci_result" >/dev/null; then
 	reject ci-not-green || true
-	echo "harness-merge: green でないチェックがあります: $bad_checks" >&2
+	echo "harness-merge: green でないチェックがあります:" >&2
+	check_lines "$ci_result"
 	exit 1
 fi
 
@@ -149,7 +317,8 @@ if [ "$required_rc" = 0 ] && [ -n "$required" ]; then
 		if [ "$hint_rc" -gt 1 ]; then required_invalid; fi
 		[ "$hint_rc" = 0 ] || hint=""
 		req_state="$(gh pr view "$PR" --json headRefOid,statusCheckRollup)" || { reject approval-unavailable || true; exit 1; }
-		cur_head="$(jq -r '.headRefOid | strings' <<<"$req_state" 2>/dev/null)" || cur_head=""
+		req_state="$(rollup_snapshot <<<"$req_state")" || req_state=""
+		cur_head="$(jq -r '.headRefOid | strings | select(test("\\A[0-9a-f]{40}\\z"))' <<<"$req_state" 2>/dev/null)" || cur_head=""
 		want_head="$(jq -r .gate.head <<<"$snapshot")"
 		hex40='^[0-9a-f]{40}$'
 		if [[ ! "$cur_head" =~ $hex40 ]] || [[ ! "$want_head" =~ $hex40 ]] || [ "$cur_head" != "$want_head" ]; then
@@ -157,25 +326,14 @@ if [ "$required_rc" = 0 ] && [ -n "$required" ]; then
 			echo "harness-merge: 承認依頼の head ${want_head:0:7} と現在の head ${cur_head:0:7} が違います。承認依頼を出し直し、現在の head で検査を実行してください" >&2
 			exit 1
 		fi
-		# 合格は積極判定のみ（一致する要素が 1 件以上で全件 SUCCESS）。jq の失敗・空出力は合格にしない。
+		# 合格は積極判定のみ（一致するグループが 1 件以上で、共通選択が残した候補が全件 SUCCESS）。jq の失敗・空出力は合格にしない。
 		# 名前は --argjson で渡し、== で完全一致させる（正規表現や部分一致にしない）。
-		unmet_rc=0
-		unmet="$(jq -c --argjson req "$required" '
-			if (.statusCheckRollup | type) != "array" then error("rollup") else . end
-			| .statusCheckRollup as $r
-			| [$req[] as $n
-				| [$r[] | select((.name // .context) == $n)
-					| (if (.status // "") != "" then (if .status == "COMPLETED" then (.conclusion // "") else .status end) else (.state // "") end)
-					| if . == "" then "不明" else . end] as $states
-				| if ($states | length) == 0 then "  - \($n): 未実行（statusCheckRollup に見つかりません）"
-				  elif all($states[]; . == "SUCCESS") then empty
-				  else "  - \($n): \([$states[] | select(. != "SUCCESS") | if IN("IN_PROGRESS", "QUEUED", "WAITING", "PENDING", "REQUESTED") then "pending(\(.))" else . end] | unique | join(", "))" end] as $lines
-			| {ok: ($lines | length == 0), lines: $lines}' <<<"$req_state" 2>/dev/null)" || unmet_rc=$?
-		if [ "$unmet_rc" != 0 ] || ! jq -e '.ok == true' <<<"$unmet" >/dev/null 2>&1; then
+		req_result="$(check_rollup "$required" <<<"$req_state")" || req_result=""
+		if [ -z "$req_result" ] || ! jq -e '.ok == true' <<<"$req_result" >/dev/null; then
 			reject required-checks-unmet || true
 			echo "harness-merge: 承認依頼の出し直しではなく、必須の検査を通してください。" >&2
 			echo "harness-merge: 必須の検査が現在の head ${cur_head:0:7} で success になっていません:" >&2
-			if [ "$unmet_rc" = 0 ]; then jq -r '.lines[]' <<<"$unmet" >&2; else echo "  - statusCheckRollup を判定できませんでした" >&2; fi
+			check_lines "$req_result"
 			if [ -n "$hint" ]; then
 				echo "$hint" >&2
 			else

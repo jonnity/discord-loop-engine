@@ -1482,10 +1482,23 @@ test("T12: チャット承認で不合格なら診断 JSON の reason が requir
 		{ fixture: chatFixture, argv: chatArgs },
 	);
 });
-test("T13: 同名の検査は全件 SUCCESS のときだけ合格", async () => {
-	await withRequired(req, [done(E2E, "SUCCESS"), done(E2E, "FAILURE")], expectReject("required-checks-unmet"));
-	await withRequired(req, [done(E2E, "SUCCESS"), done(E2E, "SKIPPED")], expectReject("required-checks-unmet"));
-	await withRequired(req, [done(E2E, "SUCCESS"), done(E2E, "SUCCESS")], (_s, r) => assert.equal(r.code, 0, r.stderr));
+test("T13: 同じワークフローの同名検査は最新を選び、同時刻の検査は全件 SUCCESS を求める", async () => {
+	const first = {
+		...done(E2E, "FAILURE"),
+		workflowName: "CI",
+		startedAt: "2026-10-27T09:00:00Z",
+		completedAt: "2026-10-27T09:10:00Z",
+	};
+	const latest = {
+		...first,
+		conclusion: "SUCCESS",
+		startedAt: "2026-10-27T09:11:00Z",
+		completedAt: "2026-10-27T09:20:00Z",
+	};
+	await withRequired(req, [latest, first], (_s, r) => assert.equal(r.code, 0, r.stderr));
+	for (const conclusion of ["FAILURE", "SKIPPED"])
+		await withRequired(req, [latest, { ...latest, conclusion }], expectReject("required-checks-unmet"));
+	await withRequired(req, [latest, latest], (_s, r) => assert.equal(r.code, 0, r.stderr));
 });
 test("T14: StatusContext（context/state）は SUCCESS のみ合格", async () => {
 	const ctx = (state: string): Rollup => ({ __typename: "StatusContext", context: E2E, state });
