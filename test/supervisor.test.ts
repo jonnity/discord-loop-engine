@@ -1602,3 +1602,80 @@ test("期限切れの Enter-only は固定入力を残し、同じ入力は次�
 		assert.deepEqual(h.keys(), [`-l ${WAKE}`, "Enter", "Enter"]);
 	}
 });
+
+function codexRequest() {
+	const log: string[] = [];
+	let current = true;
+	return {
+		log,
+		stop: () => {
+			current = false;
+		},
+		request: {
+			isCurrent: () => current,
+			sent: (id?: string) => log.push(`sent:${id ?? ""}`),
+			deferred: (d: string) => log.push(`deferred:${d}`),
+		},
+	};
+}
+
+test("Codex 終了の起床: idle・空の入力欄なら固定コマンドと Enter を 1 回送り、sendId を結果に渡す", async () => {
+	const h = wakeSetup();
+	h.sup.observeWake(() => "boot-s1");
+	const c = codexRequest();
+	h.sup.requestCodexWake("w", c.request);
+	await h.sup.wakeTarget("w");
+	assert.deepEqual(h.keys(), [`-l ${WAKE}`, "Enter"]);
+	assert.deepEqual(c.log, ["sent:boot-s1"]);
+	await h.sup.wakeTarget("w");
+	assert.equal(h.keys().length, 2, "送信後は要求が残らない");
+});
+
+test("Codex 終了の起床: 入力欄に文字がある・作業中・確認画面では send-keys を 1 回も送らず、見送り理由を返す", async () => {
+	for (const [pane, detail] of [
+		["会話\n❯ 書きかけ", "input"],
+		["esc to interrupt\n❯ ", "busy"],
+		["Do you want to proceed?\n❯ ", "permission"],
+	] as const) {
+		const h = wakeSetup({ panes: [pane, pane, pane] });
+		const c = codexRequest();
+		h.sup.requestCodexWake("w", c.request);
+		await h.sup.wakeTarget("w");
+		assert.deepEqual(h.keys(), [], pane);
+		assert.deepEqual(c.log, [`deferred:${detail}`], pane);
+	}
+});
+
+test("Codex 終了の起床: 再接続前・wake 未設定・無効になった要求では送らない。上限中は limit で見送る", async () => {
+	const off = wakeSetup({ wake: false });
+	const c0 = codexRequest();
+	off.sup.requestCodexWake("w", c0.request);
+	await off.sup.wakeTarget("w");
+	assert.deepEqual(off.keys(), []);
+	assert.deepEqual(c0.log, []);
+	const dead = wakeSetup({ live: false });
+	const c1 = codexRequest();
+	dead.sup.requestCodexWake("w", c1.request);
+	await dead.sup.wakeTarget("w");
+	assert.deepEqual(dead.keys(), []);
+	assert.deepEqual(c1.log, ["deferred:offline"]);
+	const stale = wakeSetup();
+	const c2 = codexRequest();
+	stale.sup.requestCodexWake("w", c2.request);
+	c2.stop();
+	await stale.sup.wakeTarget("w");
+	assert.deepEqual(stale.keys(), []);
+	assert.deepEqual(c2.log, []);
+});
+
+test("Codex 終了の起床: 周期・回答など他の理由の追い出し枠とは別に保持される", async () => {
+	const h = wakeSetup({ panes: ["❯ 入力中", "❯ 入力中", "❯ 入力中"] });
+	const c = codexRequest();
+	h.sup.requestCodexWake("w", c.request);
+	for (let i = 0; i < 20; i++) h.sup.requestWake("w", `回答 A-${i}`);
+	await h.sup.wakeTick();
+	h.state.panes = [IDLE];
+	h.state.i = 0;
+	await h.sup.wakeTarget("w");
+	assert.ok(c.log.includes("sent:"), "他の理由が 10 件を超えても Codex の要求は残る");
+});

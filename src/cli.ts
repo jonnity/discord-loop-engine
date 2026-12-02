@@ -172,6 +172,10 @@ async function cmdStart() {
 	const queue = () => engine?.queueTick().catch(() => log("engine: 仕事判定の実行に失敗しました"));
 	const firstWorkPoll = setTimeout(queue, 25_000);
 	const workInterval = setInterval(queue, 60_000);
+	// Codex の終了検知は仕事判定（gh）や 15 分周期から独立して 30 秒おきに行う
+	const codex = () => engine?.codexWakeTick().catch(() => log("engine: Codex 終了の巡回に失敗しました"));
+	const firstCodexPoll = setTimeout(codex, 30_000);
+	const codexInterval = setInterval(codex, 30_000);
 	setInterval(() => {
 		engine?.writeStatus();
 		engine?.maybeRequestRetro();
@@ -182,6 +186,8 @@ async function cmdStart() {
 		shuttingDown = true;
 		clearTimeout(firstWorkPoll);
 		clearInterval(workInterval);
+		clearTimeout(firstCodexPoll);
+		clearInterval(codexInterval);
 		log("engine: 停止します");
 		// 待機中の強制整理と、その読取子（tmux）を止めてから診断を書き切る。未実行の ticket は再起動後に復活させない
 		supervisor.cancelPhaseRefreshes();

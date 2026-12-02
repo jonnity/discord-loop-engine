@@ -1,6 +1,6 @@
 import "./isolate.ts";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import { setImmediate as settle } from "node:timers/promises";
@@ -678,4 +678,45 @@ test("台帳回答の PR スコープは open の現 head に一致する間だ�
 		).reasons,
 		["pr-dependabot"],
 	);
+});
+
+test("queued が 15 分以上着手されず残れば、見送り理由つきで窓口へ 1 回だけ知らせる。入力は消さず、解除されれば通知しない", async () => {
+	let labelled = true;
+	const h = engineFixture((_cmd, args) =>
+		Promise.resolve(
+			json([
+				args.some((a) => a.includes("issues("))
+					? page("issues", labelled ? [issue(1, "harness:queued")] : [])
+					: page("pullRequests", []),
+			]),
+		),
+	);
+	try {
+		h.setPane("会話の履歴\n❯ 書きかけ");
+		const journal = () => {
+			const dir = path.join(h.home, "journal");
+			return readdirSync(dir)
+				.map((f) => readFileSync(path.join(dir, f), "utf8"))
+				.join("");
+		};
+		await h.poll(0);
+		await h.poll(10 * minute);
+		assert.ok(!existsSync(path.join(h.home, "journal")) || !journal().includes("未着手"));
+		await h.poll(16 * minute);
+		await h.poll(17 * minute);
+		assert.equal(
+			journal()
+				.split("\n")
+				.filter((l) => l.includes("queued #1 が 15 分以上未着手")).length,
+			1,
+		);
+		assert.match(journal(), /理由: input/);
+		assert.deepEqual(h.keys, [], "入力欄に人の入力があるので送らない");
+		const outbox = readFileSync(path.join(h.home, "outbox", "concierge.jsonl"), "utf8");
+		assert.equal(outbox.split("\n").filter((l) => l.includes('kind":"info')).length, 1);
+		labelled = false;
+		await h.poll(40 * minute);
+	} finally {
+		await h.stop();
+	}
 });

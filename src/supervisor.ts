@@ -57,6 +57,8 @@ export interface WakeTarget {
 interface WakeState {
 	reasons: Map<string, WakeEvent>;
 	periodic?: PeriodicWake;
+	/** Codex 終了を契機にした要求。reasons と別枠なので WAKE_MAX_REASONS の追い出しを受けない */
+	codex?: CodexWake;
 	since: number | null;
 	lastSentAt: number | null;
 	sending: boolean;
@@ -81,6 +83,11 @@ export type WakeSend = {
 	decisions: string[];
 };
 type WakeEvent = { decisionId?: string; queued?: string[]; deferred?: (detail: WakeDetail) => void };
+export type CodexWake = {
+	isCurrent: () => boolean;
+	sent: (sendId?: string) => void;
+	deferred: (detail: WakeDetail) => void;
+};
 export type PeriodicWake = {
 	decisionId: string;
 	isCurrent: () => boolean;
@@ -390,7 +397,7 @@ interface RefreshPanePin {
 }
 
 export class Supervisor {
-	private wakeObserver?: (send: WakeSend) => void;
+	private wakeObserver?: (send: WakeSend) => unknown;
 	private diagnosticsEnabled: boolean;
 	private observationLastAt = new Map<string, number>();
 	private observing = new Set<string>();
@@ -845,7 +852,29 @@ export class Supervisor {
 		w.since ??= this.o.now();
 	}
 
-	observeWake(observer: (send: WakeSend) => void) {
+	/** Codex 終了の起床要求を積む（対象ごとに 1 件。置き換える）。送るのは maybeWake の判定が通ったときだけ */
+	requestCodexWake(name: string, request: CodexWake) {
+		if (!this.o.targets().some((x) => x.name === name && x.wake && !x.startupError)) return;
+		this.st(name).wake.codex = request;
+	}
+
+	cancelCodexWake(name: string) {
+		const w = this.state.get(name)?.wake;
+		if (w) w.codex = undefined;
+	}
+
+	/**
+	 * Codex 終了の起床専用の入口。対象 1 件の窓確認と maybeWake だけを行い、他の worker の通常巡回や
+	 * 長い整理の全体ロックを待たない。同じ worker との競合は maybeWake の w.sending が防ぐ。
+	 */
+	async wakeTarget(name: string) {
+		const t = this.o.targets().find((x) => x.name === name && x.wake && !x.startupError);
+		if (!t) return;
+		const wins = await this.windows(this.sessionOf(t));
+		await this.maybeWake(t, wins?.includes(windowName(t.name)) ?? false);
+	}
+
+	observeWake(observer: (send: WakeSend) => unknown) {
 		this.wakeObserver = observer;
 	}
 
@@ -866,6 +895,11 @@ export class Supervisor {
 			if (!remaining.length) events.delete(reason);
 			else if (remaining.length !== event.queued.length) events.set(reason, { ...event, queued: remaining });
 		}
+	}
+
+	private currentCodex(w: WakeState) {
+		if (w.codex && !w.codex.isCurrent()) w.codex = undefined;
+		return w.codex;
 	}
 
 	private currentPeriodic(name: string, w: WakeState) {
@@ -921,12 +955,14 @@ export class Supervisor {
 		// 最初の await より前に同期的に check-and-set する（判定中の await で別の maybeWake が割り込んでも二重に送らない）
 		const pending = this.currentPeriodic(t.name, w);
 		const queued = [...w.reasons.values()].filter((event) => event.deferred);
+		const codex = this.currentCodex(w);
 		const deferred = (reason: WakeDetail) => {
 			pending?.deferred(reason);
+			codex?.deferred(reason);
 			for (const event of queued) event.deferred?.(reason);
 		};
 		if (w.sending) return deferred("in-flight");
-		if (!w.reasons.size && !pending) return;
+		if (!w.reasons.size && !pending && !codex) return;
 		// 上限中は limit の起こし以外では送らない（他の理由が再試行の回数を食わず、あきらめ後は何も送らない）。理由は積んだまま。
 		// 同期の早期 return で、sending を立てる前なので finally の解放には影響しない
 		if (
@@ -1015,7 +1051,7 @@ export class Supervisor {
 							x.cwd === t.cwd &&
 							this.sessionOf(x) === this.sessionOf(t),
 					) ||
-				(!w.reasons.size && !periodic)
+				(!w.reasons.size && !periodic && !this.currentCodex(w))
 			)
 				return;
 			if (
@@ -1045,6 +1081,8 @@ export class Supervisor {
 			for (const [reason, event] of captured) if (w.reasons.get(reason) === event) w.reasons.delete(reason);
 			if (!w.reasons.size) w.since = null;
 			if (w.periodic === periodic) w.periodic = undefined;
+			const sentCodex = this.currentCodex(w);
+			w.codex = undefined;
 			w.enterOnly = false;
 			w.lastSentAt = this.o.now();
 			sent = true;
@@ -1064,7 +1102,13 @@ export class Supervisor {
 			if (periodic) causes.push("periodic");
 			const decisions = captured.flatMap(([, event]) => (event.decisionId ? [event.decisionId] : []));
 			if (periodic) decisions.push(periodic.decisionId);
-			this.wakeObserver?.({ project: t.name, causes: [...new Set(causes)], decisions: [...new Set(decisions)] });
+			if (sentCodex) causes.push("codex");
+			const sendId = this.wakeObserver?.({
+				project: t.name,
+				causes: [...new Set(causes)],
+				decisions: [...new Set(decisions)],
+			});
+			if (sentCodex) sentCodex.sent(typeof sendId === "string" ? sendId : undefined);
 			await this.verifyWake(t);
 		} finally {
 			w.sending = false;

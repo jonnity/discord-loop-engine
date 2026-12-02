@@ -740,6 +740,17 @@ export class Ledger {
 		appendFileSync(f, `- ${pad(d.getHours(), 2)}:${pad(d.getMinutes(), 2)} ${line}\n`);
 	}
 
+	/** 今日の journal に needle を含む行があるか（再起動後に、同じ試行 ID の行を二重に書かないための照合） */
+	journalHas(needle: string): boolean {
+		const d = this.now();
+		const f = path.join(
+			this.dir,
+			"journal",
+			`${d.getFullYear()}-${pad(d.getMonth() + 1, 2)}-${pad(d.getDate(), 2)}.md`,
+		);
+		return existsSync(f) && readFileSync(f, "utf8").includes(needle);
+	}
+
 	// --- learnings（自己改善） ----------------------------------------------------------
 	addLearning(l: Omit<Learning, "ts" | "promoted">): Learning {
 		const entry: Learning = { ...l, ts: this.iso(), promoted: false };
