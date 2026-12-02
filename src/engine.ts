@@ -21,6 +21,7 @@ import { lstat, open } from "node:fs/promises";
 import net, { type Socket } from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { CodexWakeMonitor, type CodexWakeTarget, listPanes, observeTarget, readHeartbeat } from "./codex-wake.ts";
 import { type Config, DEFAULT_FORCE_MAX_TOKENS } from "./config.ts";
 import { isLoopbackHost, startDashboard } from "./dashboard.ts";
 import { isObject, parseStrictJson } from "./harness-json.ts";
@@ -60,7 +61,15 @@ import {
 	route,
 	sanitizeUser,
 } from "./route.ts";
-import type { PeriodicWake, PhaseBoundary, RefreshResult, Supervisor, WakeDetail, WakeSend } from "./supervisor.ts";
+import type {
+	CodexWake,
+	PeriodicWake,
+	PhaseBoundary,
+	RefreshResult,
+	Supervisor,
+	WakeDetail,
+	WakeSend,
+} from "./supervisor.ts";
 import { validateToolArguments } from "./tool-validation.ts";
 import { type Cadence, classifyWork, periodicValidityMs, type ReadFailure, readWork, WorkClock } from "./work-wake.ts";
 import { resolveWorktreeRoot } from "./worktrees.ts";
@@ -218,6 +227,11 @@ export class Engine {
 	private workTargets = new Map<string, WakeProject>();
 	private workClocks = new Map<string, WorkClock>();
 	private workLogs = new Map<string, (outcome: WakeLogResult) => void>();
+	private codexMonitor?: CodexWakeMonitor;
+	// open の queued が最初に見えた時刻（壁時計）と、通知済みの番号。メモリだけで、再起動すると計り直す
+	private queuedFirstSeen = new Map<string, Map<string, number>>();
+	private queuedNotified = new Map<string, Set<string>>();
+	private lastWakeDetail = new Map<string, string>();
 	readonly sessions = new Map<string, Session>();
 	private pendingPermissions = new Map<string, string>(); // request_id → session name
 	private postQueue: Promise<unknown> = Promise.resolve(); // 論理投稿を直列にする
@@ -329,6 +343,7 @@ export class Engine {
 
 	async stop() {
 		this.workController.abort();
+		this.codexMonitor?.stop();
 		for (const name of this.workTargets.keys()) this.supervisor?.cancelPeriodicWake?.(name);
 		for (const finish of this.workLogs.values()) finish({ result: "stopped" });
 		await this.workPoll;
@@ -1554,8 +1569,10 @@ export class Engine {
 		return clock;
 	}
 
-	private onWakeSent(send: WakeSend) {
+	private onWakeSent(send: WakeSend): string {
 		this.workClock(send.project).sent(this.wakeNow());
+		// 送れたので、以前の見送り理由は古い（滞留 info に載せない）
+		this.lastWakeDetail.delete(send.project);
 		if (send.causes.includes("initial") || send.causes.includes("refresh"))
 			this.supervisor?.cancelPeriodicWake(send.project);
 		const sendId = `${this.wakeBoot}-s${++this.wakeSendSequence}`;
@@ -1571,6 +1588,7 @@ export class Engine {
 			})}`,
 		);
 		for (const id of send.decisions) this.workLogs.get(id)?.({ result: "sent", sendId });
+		return sendId;
 	}
 
 	private currentWakeProjects(strict: boolean): Map<string, WakeProject> {
@@ -1599,6 +1617,87 @@ export class Engine {
 		} catch {
 			return false;
 		}
+	}
+
+	/** Codex の巡回の対象。refresh の設定からは独立で、wake が有効な harness worker だけ */
+	private codexTargets(): CodexWakeTarget[] {
+		const out: CodexWakeTarget[] = [];
+		try {
+			const projects = this.ledger.projects();
+			for (const target of sessionTargets(this.config, projects, this.ledger)) {
+				const p = projects.find((x) => x.name === target.name);
+				if (!p?.active || p.mode !== "harness" || !target.wake || target.startupError) continue;
+				try {
+					out.push({
+						project: p.name,
+						repo: typeof p.repo === "string" ? p.repo : "",
+						mainRoot: p.path,
+						worktreeRoot: resolveWorktreeRoot({
+							repoRoot: p.path,
+							home: this.config.home,
+							project: p.name,
+							worktreeRoot: this.ledger.profile(p)?.worktreeRoot,
+						}),
+						...(target.tmuxSession ? { tmuxSession: target.tmuxSession } : {}),
+					});
+				} catch {
+					// worktreeRoot が解決できない設定は対象にしない
+				}
+			}
+		} catch (e) {
+			this.log(`engine: codex-wake の対象を読めません: ${(e as Error).message}`);
+		}
+		return out;
+	}
+
+	/**
+	 * Codex の終了を数十秒おきに見つけ、通常周期とは別に担当 worker の起床を要求する。
+	 * 送るかどうかは supervisor の maybeWake が決める（入力欄に文字があれば見送り、消さない）。
+	 */
+	codexWakeTick(): Promise<void> {
+		if (this.workController.signal.aborted || this.config.worker.wake?.enabled === false || !this.supervisor)
+			return Promise.resolve();
+		const supervisor = this.supervisor;
+		this.codexMonitor ??= new CodexWakeMonitor({
+			now: this.wakeNow,
+			wall: this.wakeWall,
+			stateFile: path.join(this.config.home, "codex-wake", "state.json"),
+			targets: () => this.codexTargets(),
+			panes: () => listPanes(this.exec, this.workController.signal),
+			observe: (t, rows) => observeTarget(this.exec, t, rows, this.workController.signal),
+			requestWake: (name, request) => supervisor.requestCodexWake?.(name, request as CodexWake),
+			cancelWake: (name) => supervisor.cancelCodexWake?.(name),
+			wakeTarget: (name) => supervisor.wakeTarget?.(name) ?? Promise.resolve(),
+			heartbeat: (t) => readHeartbeat(t.mainRoot),
+			journal: (line) => this.ledger.journal(line),
+			journalHas: (needle) => this.ledger.journalHas(needle),
+			inform: (project, text, issue) => this.deliver("concierge", text, { kind: "info", project, issue }),
+			log: this.log,
+		});
+		return this.codexMonitor.tick();
+	}
+
+	/** open の queued が 15 分たっても残っているとき、窓口へ 1 回知らせる。起こしは既存の周期に任せる */
+	private watchQueuedStall(name: string, numbers: string[]) {
+		const wall = this.wakeWall();
+		const seen = this.queuedFirstSeen.get(name) ?? new Map<string, number>();
+		const notified = this.queuedNotified.get(name) ?? new Set<string>();
+		for (const n of [...seen.keys()]) if (!numbers.includes(n)) seen.delete(n);
+		for (const n of [...notified]) if (!numbers.includes(n)) notified.delete(n);
+		for (const n of numbers) if (!seen.has(n)) seen.set(n, wall);
+		this.queuedFirstSeen.set(name, seen);
+		this.queuedNotified.set(name, notified);
+		const stale = numbers.filter((n) => !notified.has(n) && wall - (seen.get(n) ?? wall) >= 15 * 60_000);
+		if (!stale.length) return;
+		for (const n of stale) notified.add(n);
+		const reason = this.lastWakeDetail.get(name) ?? "tick 後も未着手";
+		const list = stale.map((n) => `#${n}`).join(",");
+		this.deliver(
+			"concierge",
+			`[${name}] ${list} が queued のまま 15 分以上着手されていません（直近の見送り理由: ${reason}）。入力欄に文字が残っているなどの可能性があります。人の入力は消していません。`,
+			{ kind: "info", project: name, issue: stale[0] ?? "" },
+		);
+		this.ledger.journal(`[${name}] queued ${list} が 15 分以上未着手（info 済み。理由: ${reason}）`);
 	}
 
 	/**
@@ -1668,7 +1767,10 @@ export class Engine {
 			} catch (error) {
 				local.failures.push(wakeLedgerFailure("queued-state", error));
 			}
-			if (numbers) this.supervisor?.reconcileQueuedWake?.(name, numbers);
+			if (numbers) {
+				this.supervisor?.reconcileQueuedWake?.(name, numbers);
+				this.watchQueuedStall(name, numbers);
+			}
 		}
 		const { reasons, failures, fingerprint } = classifyWork(name, remote, local, this.wakeWall(), fresh.length > 0);
 		const id = `${this.wakeBoot}-${++this.wakeSequence}`;
@@ -1714,7 +1816,11 @@ export class Engine {
 			log(result);
 		};
 		this.workLogs.set(id, finish);
-		const deferred = (detail: WakeDetail) => finish({ result: "deferred", detail });
+		const deferred = (detail: WakeDetail) => {
+			// 見送り理由は queued の滞留通知に載せる。in-flight は結果未着の仮の値なので使わない
+			if (detail !== "in-flight") this.lastWakeDetail.set(name, detail);
+			finish({ result: "deferred", detail });
+		};
 		if (fresh.length)
 			this.requestWake(name, `queued #${fresh.join(",#")}`, { decisionId: id, queued: fresh, deferred });
 		if (due)
