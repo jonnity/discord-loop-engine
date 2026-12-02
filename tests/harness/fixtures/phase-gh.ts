@@ -7,7 +7,7 @@ const head="a".repeat(40);
 interface Comment {id:number;body:string;html_url:string;user:{login:string};created_at:string;updated_at:string}
 interface PrState{head:string;comments:Comment[];reviews:unknown[];state:string;isCrossRepository:boolean}
 const state:{prs?:Record<string,Partial<PrState>>;head:string;labels:string[];comments:Comment[];reviews:unknown[];labelEvents?:unknown[];edits:number}=existsSync(stateFile)?JSON.parse(readFileSync(stateFile,"utf8")):{head,labels:["harness:impl-review","harness:merge-ok"],comments:[],reviews:[],edits:0};
-const save=()=>writeFileSync(stateFile,JSON.stringify(state));const out=(x:unknown)=>{const bytes=Buffer.from(`${typeof x==="string"?x:JSON.stringify(x)}\n`);let offset=0;while(offset<bytes.length){try{offset+=writeSync(1,bytes,offset,Math.min(4096,bytes.length-offset));}catch(error){if((error as NodeJS.ErrnoException).code!=="EAGAIN")throw error;Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,1);}}};const event=(x:string)=>appendFileSync(log,`${x}\n`);
+const save=()=>writeFileSync(stateFile,JSON.stringify(state));const outRaw=(x:string)=>{const bytes=Buffer.from(x);let offset=0;while(offset<bytes.length){try{offset+=writeSync(1,bytes,offset,Math.min(4096,bytes.length-offset));}catch(error){if((error as NodeJS.ErrnoException).code!=="EAGAIN")throw error;Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,1);}}};const out=(x:unknown)=>outRaw(`${typeof x==="string"?x:JSON.stringify(x)}\n`);const event=(x:string)=>appendFileSync(log,`${x}\n`);
 const fail=process.env.GH_FAILURE;
 // PR 5 は従来どおりトップレベルの状態、それ以外の番号は state.prs[番号] の個別状態。未登録の番号は失敗させる。
 const prView=(n:string)=>{const m=state.prs?.[n];if(n==="5")return{head:state.head,comments:state.comments,reviews:state.reviews,state:m?.state??"OPEN",isCrossRepository:m?.isCrossRepository??false};
@@ -22,13 +22,20 @@ else if(key.startsWith("issue list "))out(key.includes("harness:awaiting-merge")
 else if(/^pr view [1-9][0-9]* --json state,isCrossRepository$/.test(key)){const v=prView(args[2]!);out({state:v.state,isCrossRepository:v.isCrossRepository});}
 else if(/^pr view [1-9][0-9]* --json headRefOid -q \.headRefOid$/.test(key)&&args[2]!=="5")out(prView(args[2]!).head);
 else if(/^pr view [1-9][0-9]* --json headRefOid,url$/.test(key)&&args[2]!=="5")out({headRefOid:prView(args[2]!).head,url:`https://github.com/example/project/pull/${args[2]}`});
-else if(/^pr view [1-9][0-9]* --json mergeable,mergeStateStatus,statusCheckRollup$/.test(key)&&args[2]!=="5"){prView(args[2]!);out({mergeable:process.env.MERGEABLE??"MERGEABLE",statusCheckRollup:process.env.CI_BAD?[{name:"test",conclusion:"FAILURE"}]:[]});}
-else if(/^pr view [1-9][0-9]* --json headRefOid,statusCheckRollup$/.test(key)){if(process.env.ROLLUP_FAIL)process.exit(1);event(`rollup-view ${args[2]}`);out(process.env.ROLLUP_RAW?JSON.parse(process.env.ROLLUP_RAW):{headRefOid:process.env.ROLLUP_HEAD??prView(args[2]!).head,statusCheckRollup:JSON.parse(process.env.ROLLUP??"[]")});}
+else if(/^pr view [1-9][0-9]* --json mergeable,mergeStateStatus,statusCheckRollup$/.test(key)){
+ prView(args[2]!);event(`ci-view ${args[2]}`);
+ if(process.env.CI_ROLLUP_RAW!==undefined)outRaw(process.env.CI_ROLLUP_RAW);
+ else out({mergeable:process.env.MERGEABLE??"MERGEABLE",statusCheckRollup:JSON.parse(process.env.CI_ROLLUP??(process.env.CI_BAD?'[{"__typename":"CheckRun","name":"test","status":"COMPLETED","conclusion":"FAILURE"}]':"[]"))});
+}
+else if(/^pr view [1-9][0-9]* --json headRefOid,statusCheckRollup$/.test(key)){
+ event(`rollup-view ${args[2]}`);if(process.env.ROLLUP_FAIL)process.exit(1);
+ if(process.env.ROLLUP_RAW!==undefined)outRaw(process.env.ROLLUP_RAW);
+ else out({headRefOid:process.env.ROLLUP_HEAD??prView(args[2]!).head,statusCheckRollup:JSON.parse(process.env.ROLLUP??"[]")});
+}
 else if(key==="pr view 5 --json headRefOid -q .headRefOid"){
  if((fail==="head-before"&&state.comments.length)||(fail==="head-final"&&state.comments.some(c=>c.body.includes("harness:gate")))){state.head="b".repeat(40);save();}out(state.head);
 }
 else if(key==="pr view 5 --json headRefOid,url")out({headRefOid:state.head,url:"https://github.com/example/project/pull/5"});
-else if(key==="pr view 5 --json mergeable,mergeStateStatus,statusCheckRollup")out({mergeable:process.env.MERGEABLE??"MERGEABLE",statusCheckRollup:process.env.CI_BAD?[{name:"test",conclusion:"FAILURE"}]:[]});
 else if(key==="issue view 3 --json labels"){
  if(fail==="label-final-read"&&state.comments.some(c=>c.body.includes("harness:gate")))process.exit(1);
  out({labels:state.labels.map(name=>({name}))});

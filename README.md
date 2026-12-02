@@ -185,11 +185,22 @@ harness に切り替えると、worker は独自のループのスキルを読�
 
 `harness.json` の任意の `merge.requiredChecks` に検査名の配列（例: `["Local E2E"]`）を書くと、`harness-merge` は
 その検査が **現在の PR head で SUCCESS** であることを要求します。`statusCheckRollup` の `name`（StatusContext は `context`）と完全一致で照合し、
-SKIPPED・NEUTRAL・実行中・未実行・失敗、古い head の結果は満たしたことになりません（同名が複数あれば全件 SUCCESS が要ります）。
+一致するすべてのワークフローのグループで合格を求めます。SKIPPED・NEUTRAL・実行中・未実行・失敗、古い head の結果は満たしたことになりません。
 満たさないときは検査名と状態を表示して止まり、足すものは任意の `merge.hint`（文字列）で上書きできます。
-未指定・空配列なら従来どおり（SUCCESS・NEUTRAL・SKIPPED を green と見る CI 判定だけ）です。
+未指定・空配列なら全チェックの CI 判定だけを行います。全チェックでは SUCCESS・NEUTRAL・SKIPPED を green とします。
 `requiredChecks` や `hint` の型が不正、または `merge` がオブジェクトでないときは、設定ミスで検査が外れないよう拒否します。
 `harness-merge <issue> --pr <番号>` にも同じ判定が効きます。Dependabot 用の `harness-merge --pr <番号>` には課しません。
+
+全チェックと必須チェックでは、ワークフロー名と検査名の組ごとに、完了時刻が最新の CheckRun を判定します。
+StatusContext は報告名ごとに作成時刻で比較します。最新が同時刻ならその全件を判定します。
+未完了の CheckRun があるグループや、複数件の時刻が不明または比較軸が混在するグループでは停止します。
+開始順と完了順が逆転した CheckRun や、実行時間が重なった CheckRun の不合格も判定に残ります。
+gh が CheckRun の `workflowName` を出さない版では、同名の CheckRun の旧結果も判定し、不合格があれば停止します。
+
+`cancel-in-progress` 型の再実行では、同じワークフローの別 run と確認でき、時刻条件を満たす旧 `CANCELLED` は新しい成功の妨げになりません。同じ run の並列脚に `CANCELLED` が残る場合は停止します。
+同一 run 内の再実行は run ID が同じため、旧 `CANCELLED` が残ると停止し、逐次実行で旧 `FAILURE` の後に最新の `SUCCESS` があれば通ります。
+同一 run に残る旧 `FAILURE`・`TIMED_OUT` からは並列脚の失敗と失敗ジョブの再実行を区別できないため、逐次実行では完了時刻が最新の結果で判定します。
+`CANCELLED` は打ち切りの副産物としても残り、取消の結果から再実行かどうかを区別できないため、同一 run と確認できれば旧結果も判定に残す安全側の例外とします。
 
 ### 環境の前提を確認する（`preflight`）
 
