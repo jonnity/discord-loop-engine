@@ -117,6 +117,8 @@ tmux attach -t dle        # Ctrl-b w でウィンドウ一覧 → dle-concierge 
 
 `Ctrl-b d` で tmux から抜けても動き続けます。Discord に窓口から「窓口を起動しました」と届けば準備完了です。
 
+WSL2 で既存のユーザー systemd の `dle.service` を運用している場合は、[engine の停止通知と自動復帰](docs/engine-availability.md)も設定できます。
+
 ### 6. リポジトリを追加する
 
 ```bash
@@ -376,6 +378,8 @@ git -C ~/discord-loop-engine pull
 claude plugin marketplace update discord-loop-engine
 claude plugin update discord-loop-engine@discord-loop-engine --scope user
 ```
+
+systemd の停止監視を導入済みの環境では、[監視の更新手順](docs/engine-availability.md#更新)に沿って、CLI checkout と配備した unit を照合してください。
 
 marketplace の取得とインストール済み plugin の更新は別です。同じ version のままでは cache の内容は更新されず、`latest` と出ても内容が古い場合があります。
 plugin の cache が古いと、worker の PATH に `harness-codex` などの入口が入らず、許可を足しても届きません。

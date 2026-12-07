@@ -1,0 +1,12 @@
+[Unit]
+Description=Check DLE engine availability
+
+[Timer]
+OnActiveSec=1min
+OnCalendar=*-*-* *:00,30:00 UTC
+AccuracySec=30s
+WakeSystem=no
+Persistent=no
+
+[Install]
+WantedBy=timers.target
