@@ -1,0 +1,11 @@
+[Unit]
+Description=Send the DLE engine health signal
+
+[Service]
+Type=oneshot
+ExecStart="@DLE_NODE@" "@DLE_HEARTBEAT@" "@DLE_SOCKET@"
+LoadCredential=ping-url:%h/.config/dle-health/ping-url
+TimeoutStartSec=6min
+TimeoutStopSec=5s
+KillMode=control-group
+UnsetEnvironment=NODE_DEBUG NODE_OPTIONS NODE_TLS_REJECT_UNAUTHORIZED

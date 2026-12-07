@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodically start the DLE user manager for UID %i
+
+[Timer]
+OnActiveSec=50min
+OnUnitActiveSec=50min
+AccuracySec=30s
+WakeSystem=no
+
+[Install]
+WantedBy=timers.target
