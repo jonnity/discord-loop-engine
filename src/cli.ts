@@ -11,6 +11,7 @@
 //   dle projects [--json]    登録済みのリポジトリ（モード・接続・設定の状態）
 //   dle tasks [--all]        台帳のタスク
 //   dle attention            あなた待ち（--all / --answered と --json で保存済み台帳）
+//   dle usage                Claude の消費をプロジェクト・主体・工程別に集計する
 //   dle board                ボード
 //   dle restart <名前>       窓口や worker を起動し直す（concierge / プロジェクト名）
 //   dle restart --limited | --all [--except 名前...]   上限で止まった worker だけ / 全員を起動し直す
@@ -28,6 +29,7 @@ import { CONFIG_TEMPLATE, type Config, loadConfig, readToken } from "./config.ts
 import { Engine } from "./engine.ts";
 import { Gateway } from "./gateway.ts";
 import { Ledger, type Project } from "./ledger.ts";
+import { runUsage } from "./phase-usage.ts";
 import { registerProject } from "./projects.ts";
 import { dleHome, type EngineMessage, lineReader, PROTOCOL_VERSION, send } from "./protocol.ts";
 import { RefreshDiagnostics } from "./refresh.ts";
@@ -529,6 +531,9 @@ const commands: Record<string, () => unknown> = {
 			l.tasks().filter((t) => flags.all || t.status !== "done"),
 		),
 	attention: () => cmdAttention(argv),
+	usage: async () => {
+		process.exitCode = await runUsage(argv);
+	},
 	board: () => cmdRead("board_show", {}, (l) => l.renderBoard()),
 	restart: () => cmdRestart(argv),
 	mode: () => cmdMode(rest[0], rest[1], flags),

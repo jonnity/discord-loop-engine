@@ -1238,6 +1238,61 @@ claimを自動で消したり再試行したりしない。再診断の必要性
 数値/enumだけの合成fixtureへ還元する。実際の文や写真をリポジトリへ移さない。
 診断の保存成功は候補原因や整理許可の証明ではなく、識別できなければ判定を緩めない。
 
+### Claude の消費をプロジェクト・主体・工程で調べる
+
+`dle usage` は Claude の JSONL を読み、プロジェクト・本体/サブエージェント・設計/実装/レビュー/巡回の組と小計を出す。
+入力は既定で `~/.claude/projects`。別のログ保管先を使う場合は、その `projects` の親を `--claude-home` に指定する。
+標準出力は Markdown が既定で、`--format json` で同じ集計を機械処理できる。エンジンの起動は不要。
+
+```bash
+dle usage --from 2026-01-01T00:00:00+09:00 --until 2026-01-01T05:00:00+09:00
+dle usage --from 2026-01-01T00:00:00Z --until 2026-01-08T00:00:00Z --context "$USAGE_CONTEXT" --format json
+```
+
+期間はタイムゾーン付きの終了済み時刻で、指定精度はミリ秒まで。開始を含み、終了を含まない。
+同じ `message.id` は最早時刻で一意化してから窓に入れ、usage・モデル・親 session・実行主体の証拠が競合する ID は全除外する。
+15 分枠は UTC で、窓が枠の途中から始まる場合も時刻見出しには枠の先頭を表示する。
+換算は入力 + cache 書き込み × 1.25 + cache 読み込み × 0.1 + 出力 × 5。
+平均文脈は入力・cache 書き込み・cache 読み込みを足して呼出し数で割る。分母が 0 なら JSON は `null`。
+換算と平均文脈は調査指標。設計・実装の集計には Claude の起動・監視・代行が含まれ、Codex の使用量は計測範囲外。
+
+プロジェクト名を表示するときは、所有者が対象期間の登録・過去の session を照合し、私有ディレクトリに
+ファイルを作って `--context` へ渡す。公開可能な表示名を選び、JSON は `umask 077` で保存する。
+
+```json
+{
+  "schemaVersion": 1,
+  "projects": [
+    { "project": "example", "paths": ["/absolute/project"], "mode": "harness" },
+    { "project": "concierge", "paths": ["/absolute/concierge"], "mode": "concierge" }
+  ],
+  "sessions": [
+    {
+      "sessionId": "owner-verified-session",
+      "project": "example",
+      "cwd": "/absolute/project",
+      "worktreeRoot": "/absolute/worktree"
+    }
+  ],
+  "outOfScopeSessions": []
+}
+```
+
+`paths` と `cwd` は絶対パス。独自ループは `mode: "native"`、窓口の表示名と mode は `concierge`。
+登録範囲外の確認済み worktree は `worktreeRoot` に指定する。表示名は英数字で始まる 64 字以内の英数字・ピリオド・
+アンダースコア・ハイフンで、`unknown` は集計の予約語。明示的に除外する session は省略可能な `outOfScopeSessions` に列挙できる。
+登録パスだけに一致する呼出しは `unverified`、確認済みの session と作業場所に一致する呼出しは `dle` に入る。
+`out-of-scope` は明示除外された session の集計で、各範囲は全体の内数。context を省略した場合も主体と判別できた工程を集計する。
+
+工程は成功を照合できたコマンドと Agent の親子関係、巡回の開始マーカーを使う。根拠が不足する軸は `unknown` になり、
+有効な呼出しの全体には含まれる。巡回の `human` は手動と起床を区別できる根拠がなければ起点 `unknown`。
+レビュー試行の補助集計は固定依頼と紐づいた起動の費用を示し、過去の差し戻し理由には運用記録の照合が要る。
+JSON の `coverage` と `inputStatus` で不明の量と欠測の理由を確認する。本文・生ログ・内部 ID・入力パスは出力しない。
+
+読み取り中に行が追記された場合も採取開始時点のファイル長までを読む。symlink、4 MiB を超える行、途中の末尾行、
+壊れた行、切り詰め・置換を診断に残す。終了値は完備なら 0、入力ルート・出力失敗など結果を作れないときは 1、
+引数や context が不正なら 2、理由つきの部分集計は 3。工程やプロジェクトの不明だけなら終了値は 0。
+
 ### 文脈整理の基準取得と比較
 
 `src/usage-summary.ts` は Node 標準ライブラリだけの単一ファイルで、私有領域へコピーして実行できる。
