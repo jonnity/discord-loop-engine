@@ -130,7 +130,8 @@ Bash の権限判定による拒否は、start が動いていない場合もあ
 - `harness-codex` が PATH に無い（plugin cache が古い）ときは、絶対パスや直接起動に落とさず blocked（`launch-failed`、理由は「plugin cache が古い」）。人の作業は plugin の更新と worker の再起動。
 - 許可に合わず確認が出る形（絶対パス・env 前置・置換付き）も、形を変えて再投入せず blocked（`tool-denied`）。
 - start が stdout に `warning: bypass-rejected` を出したら、プロジェクトの `codex.command` が受け入れ形でなく無視された（既定の workspace-write で起動済み）。監視を続け、窓口へ info を 1 回送る（修正はオーナーの作業）。
-- stop が `not-killed:` を出したら、窓の所有を確認できず kill していない。窓口へ info を 1 回送り、人に kill を頼む。`tmux kill-window` を直接打たない。
+- Codex の窓は `harness-codex stop` で片付ける。stop が `not-killed:` を出したら、窓の所有を確認できず kill していない。窓口へ info を 1 回送り、人に確認と片付けを頼む。自分で作った窓にも `tmux kill-session`・`tmux kill-window`・`tmux kill-server` を直接実行しない。
+- 停止ガードはコマンドを問わず引数の引用外にある停止語を止め、`trap`、`source`、標準入力、`script -c` などの静的なシェル本文や `tmux source-file` などの静的な tmux 命令列も検査する。`make kill` や `docker kill 名前` も止まる。検索や表示に使う停止語は引用する。
 
 ## フェーズ（ラベル）
 
@@ -605,8 +606,10 @@ T5 は gate 取得の非0を stub で注入する単体検証であり、不正 
 **終了済みのウィンドウ**（`harness-codex-status status` が `exited:<code>` / `exited:unknown`）は、
 サブエージェントを起こさずに判定する: ペイン末尾（`tmux capture-pane -pt "$(cat "$WT/.harness/<window>.id")" | tail -30`）か
 `$WT/.harness/<window>.exit` を見て、認証切れ・usage limit なら「フォールバック」節へ、それ以外は
-`harness-codex stop <window> "$WT"`（ウィンドウと `.id`・`.exit` を消す。`tmux kill-window` を直接打たない）で片付けてから同じ依頼で共通起動手順に従い `harness-codex start` し直す。**終了済みのウィンドウは必ず
+`harness-codex stop <window> "$WT"`（ウィンドウと `.id`・`.exit` を消す）で片付けを確認してから同じ依頼で共通起動手順に従い `harness-codex start` し直す。
+自分で作った窓にも `tmux kill-session`・`tmux kill-window`・`tmux kill-server` を直接実行しない。`not-killed:` が返ったら窓口を通じて人に確認と片付けを頼む。**終了済みのウィンドウは必ず
 `harness-codex stop` で片付ける**（残すとシェパードが毎 tick 拾う）。
+停止語は、別コマンドの引用されていない引数や、コマンドとして読み込まれる本文でもガードの対象になる。
 
 15分経っても出力が無ければ `tmux capture-pane -pt "$(cat "$WT/.harness/codex-<spec|impl>-{n}.id")" | tail -30` を **サブエージェントに**
 読ませて状態だけ受け取る。

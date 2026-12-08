@@ -63,7 +63,7 @@ export interface AddedAttention {
 
 /**
  * harness: discord-loop-engine の issue-loop で進める（設定はリポジトリか engine 側の harness.json）
- * native:  リポジトリ独自のループ（oogiri-doc の /parallel-cycle-loop など）で進める。ハーネスの設定もガードも使わない
+ * native:  リポジトリ独自のループ（oogiri-doc の /parallel-cycle-loop など）で進める。全 worker 共通の停止ガードは適用する
  */
 export type LoopMode = "harness" | "native";
 

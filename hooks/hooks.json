@@ -1,5 +1,5 @@
 {
-	"description": "discord-loop-engine: ハーネスの入口（harness-phase / harness-merge / harness-notify）を迂回するコマンドを止める",
+	"description": "discord-loop-engine: worker の Bash で停止命令、引数の引用外にある停止語、対応する入口の静的なシェル本文と tmux 命令列を検査し、開始時に停止操作の指示を渡す。ハーネスの入口（harness-phase / harness-merge / harness-notify）の迂回も止める",
 	"hooks": {
 		"PreToolUse": [
 			{
@@ -7,7 +7,27 @@
 				"hooks": [
 					{
 						"type": "command",
-						"command": "${CLAUDE_PLUGIN_ROOT}/bin/harness-guard"
+						"command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/harness-guard"
+					}
+				]
+			}
+		],
+		"SessionStart": [
+			{
+				"hooks": [
+					{
+						"type": "command",
+						"command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/harness-signal-guidance"
+					}
+				]
+			}
+		],
+		"SubagentStart": [
+			{
+				"hooks": [
+					{
+						"type": "command",
+						"command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/harness-signal-guidance"
 					}
 				]
 			}
