@@ -79,7 +79,7 @@ function object(value: unknown): Record<string, unknown> | null {
 		? (value as Record<string, unknown>)
 		: null;
 }
-function absoluteTime(value: string): number {
+export function absoluteTime(value: string): number {
 	if (!/T.*(?:Z|[+-]\d{2}:\d{2})$/i.test(value) || !Number.isFinite(Date.parse(value)))
 		throw new Failure(2, "日時には絶対時刻とタイムゾーンが必要です");
 	return Date.parse(value);
@@ -87,16 +87,21 @@ function absoluteTime(value: string): number {
 function empty(): Totals {
 	return { input: 0, cacheCreation: 0, cacheRead: 0, output: 0, calls: 0, averageContext: null };
 }
-function add(total: Totals, usage: Totals) {
+export type Usage = Pick<Totals, "input" | "cacheCreation" | "cacheRead" | "output" | "calls">;
+
+export function addUsage(total: Usage, usage: Usage) {
 	for (const key of ["input", "cacheCreation", "cacheRead", "output", "calls"] as const) {
 		if (!Number.isSafeInteger(total[key] + usage[key])) throw new Failure(1, "整数合計が安全な範囲を超えました");
 		total[key] += usage[key];
 	}
+}
+function add(total: Totals, usage: Totals) {
+	addUsage(total, usage);
 	const context = total.input + total.cacheCreation + total.cacheRead;
 	if (!Number.isSafeInteger(context)) throw new Failure(1, "文脈合計が安全な範囲を超えました");
 	total.averageContext = total.calls ? context / total.calls : null;
 }
-function usageOf(value: unknown): Totals | null {
+export function parseUsage(value: unknown): Usage | null {
 	const u = object(value);
 	if (!u || u.input_tokens === undefined) return null;
 	const values = [
@@ -106,9 +111,14 @@ function usageOf(value: unknown): Totals | null {
 		u.output_tokens ?? 0,
 	];
 	if (!values.every((v): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0)) return null;
-	const [input = 0, cacheCreation = 0, cacheRead = 0, output = 0] = values as number[];
-	if (!Number.isSafeInteger(input + cacheCreation + cacheRead)) return null;
-	return { input, cacheCreation, cacheRead, output, calls: 1, averageContext: input + cacheCreation + cacheRead };
+	const [input = 0, cacheCreation = 0, cacheRead = 0, output = 0] = values;
+	return { input, cacheCreation, cacheRead, output, calls: 1 };
+}
+function usageOf(value: unknown): Totals | null {
+	const usage = parseUsage(value);
+	if (!usage) return null;
+	const context = usage.input + usage.cacheCreation + usage.cacheRead;
+	return Number.isSafeInteger(context) ? { ...usage, averageContext: context } : null;
 }
 function flags(args: string[], required: string[]): Record<string, string> {
 	const parsed: Record<string, string> = Object.create(null);
@@ -467,12 +477,14 @@ function compare(f: Record<string, string>): number {
 	});
 }
 
-try {
-	const [command, ...args] = process.argv.slice(2);
-	if (command === "snapshot") process.exitCode = snapshot(flags(args, ["claude-home", "from", "until", "out"]));
-	else if (command === "compare") process.exitCode = compare(flags(args, ["before", "after", "out"]));
-	else throw new Failure(2, "snapshot または compare を指定してください");
-} catch (error) {
-	console.error(error instanceof Failure ? error.message : "集計の入出力に失敗しました");
-	process.exitCode = error instanceof Failure ? error.code : 1;
+if (import.meta.main) {
+	try {
+		const [command, ...args] = process.argv.slice(2);
+		if (command === "snapshot") process.exitCode = snapshot(flags(args, ["claude-home", "from", "until", "out"]));
+		else if (command === "compare") process.exitCode = compare(flags(args, ["before", "after", "out"]));
+		else throw new Failure(2, "snapshot または compare を指定してください");
+	} catch (error) {
+		console.error(error instanceof Failure ? error.message : "集計の入出力に失敗しました");
+		process.exitCode = error instanceof Failure ? error.code : 1;
+	}
 }

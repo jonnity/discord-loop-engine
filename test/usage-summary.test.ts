@@ -224,3 +224,17 @@ test("ゼロ分母はnull、保存入力の改変は比較拒否、入力配下�
 		rmSync(f.root, { recursive: true, force: true });
 	}
 });
+
+test("単一ファイル集計を import しても CLI は起動しない", () => {
+	const result = spawnSync(
+		process.execPath,
+		["--input-type=module", "--eval", 'await import("./src/usage-summary.ts")'],
+		{
+			encoding: "utf8",
+			timeout: 30000,
+		},
+	);
+	assert.equal(result.status, 0, result.stderr);
+	assert.equal(result.stdout, "");
+	assert.equal(result.stderr, "");
+});

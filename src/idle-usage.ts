@@ -95,10 +95,10 @@ function usageOf(value: unknown): Usage | null {
 		? (usage as Usage)
 		: null;
 }
-function contentOf(row: Record<string, unknown>): unknown {
+export function contentOf(row: Record<string, unknown>): unknown {
 	return isObject(row.message) ? row.message.content : undefined;
 }
-function userText(content: unknown): string {
+export function userText(content: unknown): string {
 	if (typeof content === "string") return content;
 	return Array.isArray(content)
 		? content
@@ -110,7 +110,7 @@ function userText(content: unknown): string {
 function toolResult(content: unknown): boolean {
 	return Array.isArray(content) && content.some((b) => isObject(b) && b.type === "tool_result");
 }
-function workOf(content: unknown): { work: boolean; damaged: boolean } {
+export function workOf(content: unknown): { work: boolean; damaged: boolean } {
 	let work = false,
 		damaged = false;
 	if (!Array.isArray(content)) return { work, damaged: typeof content !== "string" };
@@ -139,6 +139,16 @@ function workOf(content: unknown): { work: boolean; damaged: boolean } {
 		} else if (/^(?:mcp(?:__|_)|Agent)/i.test(block.name) && /comment|merge/i.test(block.name)) work = true;
 	}
 	return { work, damaged };
+}
+export function issueLoopStart(row: Record<string, unknown>, content: unknown): boolean {
+	return (
+		row.type === "user" &&
+		row.isMeta !== true &&
+		!toolResult(content) &&
+		!["peer", "task_notification", "auto_continuation"].includes(String(row.turnOrigin)) &&
+		!userText(content).includes('<channel source="dle">') &&
+		userText(content).includes(command)
+	);
 }
 function categoryOf(tick: Tick | undefined): Category {
 	if (tick && !tick.inScope) return "out-of-scope";
@@ -234,13 +244,7 @@ export function summarizeIdleUsage(snapshot: Snapshot, context: unknown) {
 			const at = time(row.timestamp);
 			const content = contentOf(row);
 			let tick = current.get(key);
-			const isStart =
-				row.type === "user" &&
-				row.isMeta !== true &&
-				!toolResult(content) &&
-				!["peer", "task_notification", "auto_continuation"].includes(String(row.turnOrigin)) &&
-				!userText(content).includes('<channel source="dle">') &&
-				userText(content).includes(command);
+			const isStart = issueLoopStart(row, content);
 			if (isStart) {
 				if (tick) tick.end = Number.isFinite(at) ? Math.min(at, until) : tick.end;
 				const trigger: Trigger =
