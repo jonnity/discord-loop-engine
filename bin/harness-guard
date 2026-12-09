@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 #
-# harness-guard — PreToolUse(Bash) hook。ハーネスの入口を迂回するコマンドを止める。
+# harness-guard — PreToolUse(Bash) hook。停止コマンドと、ハーネスの入口を迂回するコマンドを止める。
 #
-# ハーネスの設定（リポジトリか engine 側の harness.json）があるプロジェクトでだけ働く。
-# 設定の無いプロジェクトや、独自のループで進める native モード（DLE_LOOP=native）では何もしない。
+# 停止コマンドの規則は設定の無いプロジェクトや native モード（DLE_LOOP=native）も含む全 worker に適用する。
+# 下記のハーネス固有の規則は、設定（リポジトリか engine 側の harness.json）がある harness モードで働く。
 # 止めるもの:
+#   - 全 worker では許可形以外の kill、pkill、killall、xargs kill、fuser -k（シェルやラッパー経由も含む）
+#   - コマンド引数の引用外にある停止語と、trap・source・script -c などが読む静的なシェル本文や tmux 命令列の停止命令（make kill なども対象）
+#   - 全 worker では tmux の kill-session、kill-window、kill-server（入れ子も含む）→ Codex の窓は harness-codex stop を使う
 #   - harness:* ラベルの直接操作（queued / priority 以外）→ harness-phase を使う
 #     （直接付けると「人間ゲートのラベル ⇔ Discord 通知済み」が崩れるため）
 #   - gh pr merge の直接実行 → harness-merge を使う（承認記録・CI 確認・完了通知を通すため）
@@ -18,19 +21,98 @@
 set -uo pipefail
 
 # 先に入力を読み切る。読まずに終えると、書き手（Claude Code やテスト）が SIGPIPE を受けることがある
-input="$(cat)"
-[ "${DLE_LOOP:-}" = "native" ] && exit 0
+input_ok=1
+if IFS= read -r -d '' input; then
+	input_ok=0
+	while IFS= read -r -d '' input_part; do input+="$input_part"; done
+	input+="$input_part"
+fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-CONFIG="$("$SCRIPT_DIR/harness-config" --path 2>/dev/null || true)"
-[ -n "$CONFIG" ] && [ -f "$CONFIG" ] || exit 0
-
-cmd="$(printf '%s' "$input" | jq -r '.tool_input.command // empty' 2>/dev/null)"
-[ -z "$cmd" ] && exit 0
 
 deny() {
 	echo "harness-guard: $1" >&2
 	exit 2
 }
+
+signal_diagnostic() {
+	local result reason
+	# Bash のコマンド置換が消す NUL と余分な改行を、置換に渡す前に検出する。
+	if IFS= read -r -d '' result; then
+		cat >/dev/null
+		return 1
+	fi
+	if [[ "$result" = $'\nstatus:0\n' ]]; then
+		printf '%s' pass
+		return 0
+	fi
+	[[ "$result" = *$'\n\nstatus:2\n' ]] || return 1
+	reason="${result%$'\n\nstatus:2\n'}"
+	case "$reason" in
+	pkill|killall|xargs-kill|fuser-kill|tmux-kill|alternate-kill|wrapped-kill|stop-word|command-substitution|\
+	missing-target|zero-target|negative-target|unquoted-variable|multiple-targets|unlisted-option|unlisted-target)
+		printf '%s' "$reason"
+		;;
+	*) return 1 ;;
+	esac
+}
+
+contains_stop_word() {
+	local LC_ALL
+	export LC_ALL=C
+	local text="$1"
+	local stop='(^|[^[:alnum:]_-])(kill|pkill|killall|killw|kill-(s|se|ser|serv|serve|server|ses|sess|sessi|sessio|session|w|wi|win|wind|windo|window))($|[^[:alnum:]_-])'
+	local fuser='(^|[^[:alnum:]_-])fuser($|[^[:alnum:]_-])'
+	local fuser_option='(^|[^[:alnum:]_-])(-[[:alpha:]]*k[[:alpha:]]*|--kill)($|[^[:alnum:]_-])'
+	local fuser_head='^[[:space:]]*([^[:space:];|&]+/)?fuser([[:space:]]|$)'
+	if [[ "$text" =~ $stop ]]; then return 0; fi
+	[[ "$text" =~ $fuser ]] || return 1
+	if [[ "$text" =~ $fuser_option ]]; then return 0; fi
+	# 停止オプションを伴わない先頭の fuser は照会。引数などに出る停止語は止める。
+	if [[ "$text" =~ $fuser_head ]]; then text="${text#"${BASH_REMATCH[0]}"}"; fi
+	[[ "$text" =~ $fuser ]]
+}
+
+guard_signal() {
+	local result text="$input" decoded normalized
+	if [ "$input_ok" = 1 ]; then
+		if result="$(
+			{
+				printf '%s' "$input" | node "$SCRIPT_DIR/../src/harness-guard-signal.ts" 2>/dev/null
+				printf '\nstatus:%s\n' "$?"
+			} | signal_diagnostic
+		)"; then
+			[ "$result" = pass ] && return 0
+			if [ "$result" = stop-word ]; then
+				deny '停止語を含む引数を止めました（stop-word）。make kill や docker kill も対象です。検索や表示に使う文字列は引用してください。'
+			fi
+			deny "停止コマンドを止めました（$result）。対象の所属と同一性を確認してください。Codex の窓には harness-codex stop を使ってください。"
+		fi
+		# 復元できる場合は他の JSON フィールドを照合に含めない。
+		if decoded="$(printf '%s' "$input" | jq -jers '
+			select(length == 1) | .[0] | select(type == "object") |
+			.tool_input | select(type == "object") | .command |
+			select(type == "string") | select(index("\u0000") == null) | . + "\n."
+		' 2>/dev/null)"; then
+			text="${decoded%$'\n.'}"
+		fi
+	fi
+	normalized="${text//$'\\\n'/}"
+	normalized="${normalized//[\"\'\\\\]/}"
+	if contains_stop_word "$text" || contains_stop_word "$normalized"; then
+		deny '入力の構文を解析できず、停止コマンドに該当しうる語があるため止めました。'
+	fi
+}
+
+if [ "${DLE_ROLE:-}" = worker ]; then
+	guard_signal
+fi
+
+[ "${DLE_LOOP:-}" = "native" ] && exit 0
+CONFIG="$("$SCRIPT_DIR/harness-config" --path 2>/dev/null || true)"
+[ -n "$CONFIG" ] && [ -f "$CONFIG" ] || exit 0
+
+cmd="$(printf '%s' "$input" | jq -r '.tool_input.command // empty' 2>/dev/null)"
+[ -z "$cmd" ] && exit 0
 
 codex_diagnostic() {
 	local result

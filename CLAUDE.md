@@ -19,7 +19,7 @@ channel/server.ts 各セッションに入る MCP サーバー（channel）。�
 skills/           concierge（窓口）・issue-loop / issue-cycle（worker）・retrospective（自己改善）など
 agents/           advisor（Opus の相談役）・harness-implementer（Codex の代打）
 bin/              dle と harness-*（bash。ハーネスの入口）
-hooks/            harness-guard（入口の迂回を止める）
+hooks/            harness-guard（入口の迂回を制限し、全 worker の引数の引用外にある停止語と静的なシェル本文や tmux 命令列を検査）・開始時の停止操作の指示
 templates/        プロジェクト設定の例（profile.example.json・examples/）
 test/             node --test / tests/harness/run.sh（bash スクリプトのテスト）
 ```

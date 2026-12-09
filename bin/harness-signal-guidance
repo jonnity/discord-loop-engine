@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+#
+# harness-signal-guidance — worker とサブエージェントに同じ停止操作の指示を渡す。
+
+set -uo pipefail
+
+fail() {
+	printf '%s\n' 'harness-signal-guidance: 開始時の停止操作の指示を生成できませんでした。' >&2
+	exit 1
+}
+
+# 非 worker や不正入力でも書き手を SIGPIPE に巻き込まないよう、先に EOF まで読む。
+input_ok=1
+if IFS= read -r -d '' input; then
+	cat >/dev/null
+	input_ok=0
+fi
+[ "${DLE_ROLE:-}" = worker ] || exit 0
+[ "$input_ok" = 1 ] || fail
+
+event="$(printf '%s' "$input" | jq -ers '
+	select(length == 1) | .[0] | select(type == "object") |
+	.hook_event_name | select(. == "SessionStart" or . == "SubagentStart")
+' 2>/dev/null)" || fail
+case "$event" in
+SessionStart|SubagentStart) ;;
+*) fail ;;
+esac
+
+guidance='プロセスを停止する前に、起動時の記録と照合し、対象の所属と同一性を確かめてください。対象は今回の検証で自分が起動したプロセスか、同じシェル内のジョブに限ります。engine、他の worker、ユーザー systemd、出所不明の PID は対象外です。
+PID が空、0、負数、非数字の場合や、対象の同一性を確認できない場合は操作を中止してください。プロセス検索の結果や検索失敗時の代替値を対象に転用しないでください。正の PID、"$pid" のように引用した変数、$!、%1 でも操作前に同じ確認が必要です。
+kill の対象は1個に限ります。シグナルを指定するときは -INT、-TERM、-9、-0 のどれか1個を使い、必要なら対象の直前に -- を置いてください。
+pkill、killall、xargs kill、fuser の停止オプション、置換を使った kill、非引用の変数、複数対象、ラッパーや別表記を介した kill は使わないでください。
+引数に引用されていない停止語があると、make kill や docker kill なども止まります。検索や表示に使う文字列は引用してください。trap、source、標準入力や script -c などの静的なシェル本文と、tmux source-file などの静的な tmux 命令列も検査されます。
+自分で作った窓にも tmux kill-session、tmux kill-window、tmux kill-server は使わないでください。Codex の窓は harness-codex stop で片付けます。not-killed: など所有を確認できない結果は窓口を通じて人の確認へ回してください。
+検証コード、スクリプト、委譲先にも同じ対象確認を適用してください。停止コマンドの hook 試験では文字列だけを入力に使ってください。'
+
+output="$(jq -nc --arg event "$event" --arg context "$guidance" '{hookSpecificOutput:{hookEventName:$event,additionalContext:$context}}' 2>/dev/null)" || fail
+[ -n "$output" ] || fail
+printf '%s\n' "$output"

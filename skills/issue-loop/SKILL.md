@@ -109,6 +109,7 @@ printf 'last_tick_at=%s\nheartbeat_interval=%s\n' "$(date -u +%FT%TZ)" "${INTERV
 `harness-codex-status status <window> "$WT"` を呼ぶ。`tmux list-windows -a | grep` のような名前での検索はしない
 （別プロジェクトの同名ウィンドウを拾い、終了済みのウィンドウ（`remain-on-exit` で残る）も区別できず、
 サブエージェントを毎 tick 起こしてしまう）。
+停止ガードは、別コマンドの引用されていない引数、対応する入口の静的なシェル本文や tmux 命令列にある停止語も検査する。Codex の窓は下の `harness-codex stop` で片付ける。
 
 実際の走査は以下。id の所在から WT を得るので、外部・相対・絶対・空白入りの配置でも同じ場所を監視し、片付ける。解決失敗では走査を始めない。
 
