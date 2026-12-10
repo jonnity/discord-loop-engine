@@ -153,6 +153,39 @@ function styledLines(raw: string, strict = false): Cell[][] | null {
 	return lines;
 }
 
+/**
+ * 属性付き capture（capture-pane -p -e）で、入力欄が淡色の候補（SGR 2 だけ）だけかを判定する。
+ * plain は同じ判定で使った属性なしの capture。入力行の文字が食い違えば（撮る間に人が入力した等）偽。
+ * 描画元の照合（#98）は整理の判断用。起こしは人の入力を消さないことだけが要るので、dim 以外の文字が無いことだけを見る。
+ * 行の窓は経路側の inputText と同じく、末尾 \n が作る空要素を落とさずに末尾 15 行を数える（落とすと経路側と判定が食い違う）。
+ */
+export function ghostOnlyPrompt(styled: string, plain: string): boolean {
+	if (Buffer.byteLength(styled) > 65536) return false;
+	if (strictEmptyPrompt(plain)) return false;
+	const cells = styledLines(styled);
+	if (!cells) return false;
+	const window = cells.slice(-15);
+	const styledText = window.map((row) => row.map((cell) => cell.text).join(""));
+	const plainText = plain.split("\n").slice(-15);
+	const locate = (lines: string[]): number | null => {
+		const index = lines.findLastIndex((line) => /^\s*❯/.test(line));
+		if (index < 0) return null;
+		const below = lines.slice(index + 1);
+		const divider = below.findIndex((line) => /^\s*[─━-]{3,}\s*$/.test(line));
+		return (divider < 0 ? below : below.slice(0, divider)).every((line) => !line.trim()) ? index : null;
+	};
+	const index = locate(plainText);
+	if (index === null || locate(styledText) !== index) return false;
+	if ((styledText[index] ?? "").trimEnd() !== (plainText[index] ?? "").trimEnd()) return false;
+	const row = window[index] ?? [];
+	const mark = row.findIndex((cell) => cell.text === "❯");
+	if (mark < 0) return false;
+	const body = row.slice(mark + 1).filter((cell) => cell.text.trim() !== "");
+	return (
+		body.length > 0 && body.every((cell) => cell.dim && cell.foreground.length === 0 && cell.attributes.length === 0)
+	);
+}
+
 const CAPTURE_LIMIT = 65536;
 const CAPTURE_TIMEOUT_MS = 2000;
 const PLACEHOLDER_TEXT =

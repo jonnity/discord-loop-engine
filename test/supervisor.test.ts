@@ -583,6 +583,7 @@ const IDLE = "会話の履歴\n❯ ";
 function wakeSetup(
 	o: {
 		panes?: (string | null)[]; // capture のたびに順に返す（尽きたら最後を繰り返す）
+		styled?: (string | null)[]; // capture-pane -e のたびに順に返す。省略時は直前の属性なしの画面（SGR なし）
 		wake?: boolean;
 		live?: boolean;
 		status?: string;
@@ -601,6 +602,9 @@ function wakeSetup(
 	const state = {
 		panes: o.panes ?? [IDLE],
 		i: 0,
+		si: 0,
+		styled: o.styled,
+		last: null as string | null,
 		live: o.live ?? true,
 		fail: o.failFlags ?? new Set<string>(),
 		now: 10 * 60_000,
@@ -622,7 +626,12 @@ function wakeSetup(
 			if (args[0] === "list-windows") return { ok: true, stdout: "dle-w" };
 			if (args[0] === "display-message") return { ok: true, stdout: "123" };
 			if (args[0] === "capture-pane") {
+				if (args.includes("-e")) {
+					const q = state.styled ? state.styled[Math.min(state.si++, state.styled.length - 1)] : state.last;
+					return q === null || q === undefined ? { ok: false, stdout: "" } : { ok: true, stdout: q };
+				}
 				const p = state.panes[Math.min(state.i++, state.panes.length - 1)];
+				state.last = p ?? null;
 				return p === null || p === undefined ? { ok: false, stdout: "" } : { ok: true, stdout: p };
 			}
 			if (args[0] === "send-keys") {
@@ -1678,4 +1687,112 @@ test("Codex 終了の起床: 周期・回答など他の理由の追い出し枠
 	h.state.i = 0;
 	await h.sup.wakeTarget("w");
 	assert.ok(c.log.includes("sent:"), "他の理由が 10 件を超えても Codex の要求は残る");
+});
+
+// --- 入力欄の淡色の候補（ゴースト）だけのときは起こす（#110） -----------------------------------
+const GHOST_RULE = `\x1b[38;5;244m${"─".repeat(120)}`;
+const ghostRow = (body = WAKE) => `\x1b[39m❯\u00A0\x1b[2m${body}\x1b[0m`;
+const ghostScreen = (row: string, tail: string[] = ["  ? for shortcuts"]) =>
+	`${["会話の履歴", GHOST_RULE, row, GHOST_RULE, ...tail].join("\n")}\n`;
+// biome-ignore lint/suspicious/noControlCharactersInRegex: SGR を除くのに ESC が要る
+const plainScreen = (styled: string) => styled.replace(/\x1b\[[\d;]*m/g, "");
+const GHOST = ghostScreen(ghostRow());
+const GHOST_PLAIN = plainScreen(GHOST);
+
+test("起こし(ゴースト): Codex 終了の起床は、入力欄が淡色の候補だけなら送る", async () => {
+	const h = wakeSetup({ panes: [GHOST_PLAIN], styled: [GHOST] });
+	const c = codexRequest();
+	h.sup.observeWake(() => "boot-s1");
+	h.sup.requestCodexWake("w", c.request);
+	await h.sup.wakeTarget("w");
+	assert.deepEqual(h.keys(), [`-l ${WAKE}`, "Enter"]);
+	assert.deepEqual(c.log, ["sent:boot-s1"]);
+});
+
+test("起こし(ゴースト): 周期（work-wake）の要求も、淡色の候補だけなら送る", async () => {
+	const h = wakeSetup({ panes: [GHOST_PLAIN], styled: [GHOST] });
+	h.sup.requestWake("w", "periodic", {
+		decisionId: "d",
+		isCurrent: () => true,
+		beforeInput: () => {},
+		deferred: assert.fail,
+	});
+	await h.sup.wakeTick();
+	assert.deepEqual(h.keys(), [`-l ${WAKE}`, "Enter"]);
+});
+
+test("起こし(ゴースト): 実入力に dim の補完が続く画面は人の入力として送らない", async () => {
+	const styled = ghostScreen("\x1b[39m❯\u00A0/disc\x1b[2mord-loop-engine:issue-loop\x1b[0m");
+	const h = wakeSetup({ panes: [plainScreen(styled)], styled: [styled] });
+	const c = codexRequest();
+	h.sup.requestCodexWake("w", c.request);
+	await h.sup.wakeTarget("w");
+	assert.deepEqual(h.keys(), []);
+	assert.deepEqual(c.log, ["deferred:input"]);
+});
+
+test("起こし(ゴースト): 淡色の候補だけで idle でないときの見送り理由は input ではなく busy", async () => {
+	const h = wakeSetup({ panes: [GHOST_PLAIN], styled: [GHOST], status: "busy" });
+	const c = codexRequest();
+	h.sup.requestCodexWake("w", c.request);
+	await h.sup.wakeTarget("w");
+	assert.deepEqual(h.keys(), []);
+	assert.deepEqual(c.log, ["deferred:busy"]);
+});
+
+test("起こし(ゴースト): 送る直前にゴーストが実入力に変わったら送らない", async () => {
+	const real = ghostScreen("\x1b[39m❯\u00A0書きかけ");
+	const h = wakeSetup({ panes: [GHOST_PLAIN, GHOST_PLAIN, plainScreen(real)], styled: [GHOST, GHOST, real] });
+	const c = codexRequest();
+	h.sup.requestCodexWake("w", c.request);
+	await h.sup.wakeTarget("w");
+	assert.deepEqual(h.keys(), []);
+	assert.deepEqual(c.log, ["deferred:input"]);
+});
+
+test("起こし(ゴースト): Enter だけの再送中にゴーストだけの画面なら、-l から打ち直す", async () => {
+	const h = wakeSetup({ failFlags: new Set(["Enter"]) });
+	const c = codexRequest();
+	h.sup.requestCodexWake("w", c.request);
+	await h.sup.wakeTarget("w");
+	assert.deepEqual(h.keys(), [`-l ${WAKE}`, "Enter"]);
+	h.state.fail.clear();
+	h.state.panes = [GHOST_PLAIN];
+	h.state.styled = [GHOST];
+	h.state.i = 0;
+	const c2 = codexRequest();
+	h.sup.requestCodexWake("w", c2.request);
+	await h.sup.wakeTarget("w");
+	assert.deepEqual(h.keys(), [`-l ${WAKE}`, "Enter", `-l ${WAKE}`, "Enter"]);
+	assert.equal(c2.log.length, 1);
+	assert.match(c2.log[0] ?? "", /^sent:/);
+});
+
+test("起こし(ゴースト): 入力行が末尾 15 行目なら起こし、16 行目（末尾 \\n の空要素込み）なら見送る", async () => {
+	// 入力行から末尾までの行数（空要素込み）: 区切り線 + 案内行 n 本 + 末尾の空要素
+	const screen = (below: number) =>
+		ghostScreen(
+			ghostRow(),
+			Array.from({ length: below }, () => "  案内"),
+		);
+	const inWindow = screen(12); // 入力行 + 区切り線 1 + 案内 11 + 空要素 1 = 14 行ぶんの下 → 末尾 15 行目
+	const outWindow = screen(13);
+	for (const [styled, sent] of [
+		[inWindow, true],
+		[outWindow, false],
+	] as const) {
+		const h = wakeSetup({ panes: [plainScreen(styled)], styled: [styled] });
+		const c = codexRequest();
+		h.sup.requestCodexWake("w", c.request);
+		await h.sup.wakeTarget("w");
+		assert.equal(h.keys().length > 0, sent, `${sent}`);
+	}
+});
+
+test("起こし(ゴースト): 送信後の画面がゴーストなら Enter を足さず、入力欄に残ったとも知らせない", async () => {
+	const h = wakeSetup({ panes: [IDLE, IDLE, IDLE, GHOST_PLAIN], styled: [GHOST] });
+	h.sup.requestWake("w", "dispatch");
+	await h.sup.wakeTick();
+	assert.deepEqual(h.keys(), [`-l ${WAKE}`, "Enter"]);
+	assert.deepEqual(h.skipped, []);
 });

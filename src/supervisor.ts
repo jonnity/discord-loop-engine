@@ -19,6 +19,7 @@ import {
 	capturePlaceholderEvidence,
 	createPlaceholderRendererVerifier,
 	strictEmptyPrompt as emptyPrompt,
+	ghostOnlyPrompt,
 	inspectPrompt,
 	mayHavePlaceholder,
 	type PromptEvidence,
@@ -139,6 +140,8 @@ export function wakeReadiness(input: {
 	now: number;
 	quietMs: number;
 	typed?: string;
+	/** 属性付き capture（入力欄に文字があるときだけ撮る）。淡色の候補だけなら空欄と同じ扱い */
+	styled?: string | null;
 }): { ready: boolean; why: string } {
 	const no = (why: string) => ({ ready: false, why });
 	if (!input.panes) return no("画面を取得できない");
@@ -146,7 +149,12 @@ export function wakeReadiness(input: {
 	if (a !== b) return no("画面が動いている");
 	if (b.includes(WORKING_MARK)) return no("作業中");
 	if ([...PERMISSION_PROMPTS, DEV_CHANNEL_PROMPT].some((p) => b.includes(p))) return no("確認画面");
-	if (input.typed === undefined ? !emptyPrompt(b) : inputText(b) !== input.typed) return no("入力欄が空でない");
+	if (
+		input.typed === undefined
+			? !(emptyPrompt(b) || (input.styled ? ghostOnlyPrompt(input.styled, b) : false))
+			: inputText(b) !== input.typed
+	)
+		return no("入力欄が空でない");
 	if (!input.session) return no("unknown: セッションを読めない");
 	if (input.session.status !== "idle") return no("status が idle でない");
 	if (path.resolve(input.session.cwd) !== path.resolve(input.cwd)) return no("cwd が違う");
@@ -937,13 +945,22 @@ export class Supervisor {
 		return r.ok ? r.stdout : null;
 	}
 
+	/** 属性なしの入力欄に文字があるときだけ属性付きで撮り直す（空欄の画面では capture の回数を増やさない） */
+	private async ghostOnly(name: string, plain: string | null): Promise<string | null> {
+		if (plain === null || emptyPrompt(plain) || !inputText(plain)) return null;
+		const r = await this.o.tmux(["capture-pane", "-p", "-e", "-t", this.target(name)]);
+		return r.ok ? r.stdout : null;
+	}
+
 	/** 画面だけで見られる条件（作業中・確認画面・入力欄）。送信直前の再確認でも使う */
-	private screenOk(pane: string | null, typed: string | undefined): boolean {
+	private screenOk(pane: string | null, typed: string | undefined, styled?: string | null): boolean {
 		return (
 			pane !== null &&
 			!pane.includes(WORKING_MARK) &&
 			![...PERMISSION_PROMPTS, DEV_CHANNEL_PROMPT].some((p) => pane.includes(p)) &&
-			(typed === undefined ? emptyPrompt(pane) : inputText(pane) === typed)
+			(typed === undefined
+				? emptyPrompt(pane) || (styled ? ghostOnlyPrompt(styled, pane) : false)
+				: inputText(pane) === typed)
 		);
 	}
 
@@ -993,10 +1010,14 @@ export class Supervisor {
 				detail = !exists || !this.o.isLive(t.name) ? "offline" : "refresh";
 				return;
 			}
-			const typed = w.enterOnly ? WAKE_PROMPT : undefined;
 			const first = await this.capture(t.name);
 			await this.o.wait(this.o.wakeProbeMs);
 			const second = await this.capture(t.name);
+			const styled = first !== null && first === second ? await this.ghostOnly(t.name, second) : null;
+			const ghost = styled !== null && second !== null && ghostOnlyPrompt(styled, second);
+			// 候補が出ているだけなら前に打ったコマンドは残っていない。Enter だけではなく打ち直す
+			if (w.enterOnly && ghost) w.enterOnly = false;
+			const typed = w.enterOnly ? WAKE_PROMPT : undefined;
 			// Enter の再送で、入力欄が WAKE_PROMPT 以外なら人の入力とみなして諦める（送らない）
 			if (w.enterOnly && second !== null && inputText(second) !== WAKE_PROMPT) {
 				w.enterOnly = false;
@@ -1013,6 +1034,7 @@ export class Supervisor {
 				now: this.o.now(),
 				quietMs: this.o.wakeQuietMs,
 				typed,
+				styled,
 			});
 			if (verdict.why.startsWith("unknown")) {
 				if (!w.unknownNotified) {
@@ -1029,12 +1051,14 @@ export class Supervisor {
 					)
 				)
 					detail = "permission";
-				else if ([first, second].some((pane) => pane && inputText(pane) && inputText(pane) !== typed)) detail = "input";
+				else if (!ghost && [first, second].some((pane) => pane && inputText(pane) && inputText(pane) !== typed))
+					detail = "input";
 				return;
 			}
 			// 判定と送信の間に人が入力・作業開始、または初期プロンプト・/clear が始まった場合に備えて撮り直す
 			const last = await this.capture(t.name);
-			if (!this.screenOk(last, typed)) {
+			const lastStyled = await this.ghostOnly(t.name, last);
+			if (!this.screenOk(last, typed, lastStyled)) {
 				detail = last === null ? "unknown" : "input";
 				return;
 			}
@@ -1118,15 +1142,19 @@ export class Supervisor {
 
 	/** 送信後、入力欄に残ったままなら Enter を 1 回だけ足す。それでも残れば人が見るべき状態として journal に残す */
 	private async verifyWake(t: SessionTarget) {
-		const stuck = (pane: string | null) =>
-			pane !== null && !pane.includes(WORKING_MARK) && inputText(pane) === WAKE_PROMPT;
+		// 候補（淡色）として出ているだけの WAKE_PROMPT は残った入力ではない
+		const stuck = async (pane: string | null) => {
+			if (pane === null || pane.includes(WORKING_MARK) || inputText(pane) !== WAKE_PROMPT) return false;
+			const styled = await this.ghostOnly(t.name, pane);
+			return !(styled !== null && ghostOnlyPrompt(styled, pane));
+		};
 		await this.o.wait(this.o.wakeVerifyMs);
 		if (!this.o.targets().some((x) => x.name === t.name && x.cwd === t.cwd && this.sessionOf(x) === this.sessionOf(t)))
 			return;
-		if (!stuck(await this.capture(t.name))) return;
+		if (!(await stuck(await this.capture(t.name)))) return;
 		await this.o.tmux(["send-keys", "-t", this.target(t.name), "Enter"]);
 		await this.o.wait(this.o.wakeVerifyMs);
-		if (stuck(await this.capture(t.name)))
+		if (await stuck(await this.capture(t.name)))
 			this.o.onWakeSkipped(t.name, "起こしのコマンドが入力欄に残っています（確認してください）");
 	}
 

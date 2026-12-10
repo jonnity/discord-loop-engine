@@ -10,6 +10,7 @@ import { test } from "node:test";
 import {
 	capturePlaceholderEvidence,
 	createPlaceholderRendererVerifier,
+	ghostOnlyPrompt,
 	inspectPrompt,
 	maskPrompt,
 	samplePrompt,
@@ -628,4 +629,62 @@ test("壊れたclaim・claim symlink・既存sampleは削除や上書きをし�
 			await rm(home, { recursive: true, force: true });
 		}
 	}
+});
+
+// --- 起こし用の淡色の候補の判定（#110） --------------------------------------------------------
+const RULE = `\x1b[38;5;244m${"─".repeat(120)}`;
+const GHOST_ROW = "\x1b[39m❯\u00A0\x1b[2m/discord-loop-engine:issue-loop\x1b[0m";
+const screenOf = (row: string, tail: string[] = ["  ? for shortcuts"]) =>
+	`${["会話の履歴", RULE, row, RULE, ...tail].join("\n")}\n`;
+// biome-ignore lint/suspicious/noControlCharactersInRegex: SGR を除くのに ESC が要る
+const plainOf = (styled: string) => styled.replace(/\x1b\[[\d;]*m/g, "");
+const ghostOnly = (styled: string) => ghostOnlyPrompt(styled, plainOf(styled));
+
+test("ghostOnlyPrompt: 実画面の形（NBSP の後に SGR 2 だけの候補）は真。空白・非 / の候補も真", () => {
+	assert.equal(ghostOnly(screenOf(GHOST_ROW)), true);
+	assert.equal(ghostOnly(screenOf("\x1b[39m❯\u00A0\x1b[2mfix the bug now\x1b[0m")), true);
+	assert.equal(ghostOnly(screenOf("\x1b[39m❯\u00A0\x1b[2m次の作業を始める\x1b[0m")), true);
+});
+
+test("ghostOnlyPrompt: dim でない文字・ほかの色や属性が付いた文字が 1 つでもあれば偽", () => {
+	const rows = [
+		"\x1b[39m❯\u00A0書きかけ",
+		"\x1b[39m❯\u00A0/disc\x1b[2mord-loop-engine:issue-loop\x1b[0m",
+		"\x1b[39m❯\u00A0\x1b[2;90mghost\x1b[0m",
+		"\x1b[39m❯\u00A0\x1b[2;4mghost\x1b[0m",
+		"\x1b[39m❯\u00A0\x1b[2;44mghost\x1b[0m",
+		"\x1b[39m❯\u00A0\x1b[2;38;5;246mghost\x1b[0m",
+		"\x1b[39m❯\u00A0\x1b[2mgho\x1b[22mst\x1b[0m",
+	];
+	for (const row of rows) assert.equal(ghostOnly(screenOf(row)), false, row);
+});
+
+test("ghostOnlyPrompt: 複数行の入力・撮影間の変化・空欄・❯ なし・解釈できない制御列・64KiB 超は偽", () => {
+	const styled = screenOf(GHOST_ROW);
+	const plain = plainOf(styled);
+	const multi = `会話\n${GHOST_ROW}\n続きの行\n${RULE}\n`;
+	assert.equal(ghostOnly(multi), false);
+	assert.equal(ghostOnlyPrompt(styled, plain.replace("issue-loop", "other")), false);
+	assert.equal(ghostOnlyPrompt(styled, `${plain}`.replace("❯", "x\n❯")), false);
+	const empty = screenOf("\x1b[39m❯\u00A0");
+	assert.equal(ghostOnly(empty), false);
+	assert.equal(ghostOnly(`会話\n${RULE}\n`), false);
+	assert.equal(ghostOnlyPrompt(`${styled}\x1b[?25h`, plain), false);
+	const big = `${"あ".repeat(30000)}\n${styled}`;
+	assert.equal(ghostOnlyPrompt(big, plainOf(big)), false);
+});
+
+test("ghostOnlyPrompt: 行の窓は末尾 \\n の空要素込みで末尾 15 行（経路側の inputText と同じ）", () => {
+	const at = (below: number, trailing = "") =>
+		`${screenOf(
+			GHOST_ROW,
+			Array.from({ length: below }, () => "  案内"),
+		)}${trailing}`;
+	// 入力行から下: 区切り線 1 + 案内 below + 空要素 1
+	assert.equal(ghostOnly(at(12)), true, "末尾 15 行目");
+	assert.equal(ghostOnly(at(13)), false, "末尾 16 行目");
+	assert.equal(ghostOnly(at(10, "\n\n")), true, "末尾に空行が続いても窓内");
+	assert.equal(ghostOnly(at(11, "\n\n")), false, "末尾に空行が続いて窓外");
+	const styled = `${"履歴\n".repeat(20)}${at(2)}`;
+	assert.equal(ghostOnlyPrompt(styled, plainOf(styled).replace(/\n$/, "")), false, "片側だけ末尾改行なし");
 });
