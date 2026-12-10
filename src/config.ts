@@ -83,6 +83,14 @@ export interface Config {
 	reactionEmoji?: string | null;
 	/** 読み取り専用の Web ダッシュボード。optional（型付きの Config リテラルを壊さない）。未設定は無効 */
 	dashboard?: { enabled: boolean; host: string; port: number; allowedHosts: string[] };
+	/** マージ後に実運用 checkout を更新して engine を再起動する設定。optional（型付きの Config リテラルを壊さない）。未設定・null は無効 */
+	selfUpdate?: SelfUpdateConfig | null;
+}
+
+export interface SelfUpdateConfig {
+	checkout: string;
+	service: string;
+	branch: string;
 }
 
 export const DASHBOARD_DEFAULTS = { enabled: false, host: "127.0.0.1", port: 4870, allowedHosts: [] as string[] };
@@ -146,6 +154,47 @@ export function expandHome(p: string): string {
 	return p.startsWith("~/") ? path.join(os.homedir(), p.slice(2)) : p;
 }
 
+/** selfUpdate の検査。未設定は null、不正は理由、有効なら正規化した値。loadConfig（厳格）と trigger（緩い）で共有する */
+export function checkSelfUpdate(v: unknown): { ok: SelfUpdateConfig } | { error: string } | null {
+	if (v === undefined || v === null) return null;
+	if (typeof v !== "object" || Array.isArray(v)) return { error: "selfUpdate: オブジェクトにしてください" };
+	const o = v as Record<string, unknown>;
+	if (typeof o.checkout !== "string" || o.checkout === "")
+		return { error: "selfUpdate.checkout: 実運用 checkout の絶対パス（~/ 始まり可）の文字列にしてください" };
+	const checkout = expandHome(o.checkout);
+	if (!path.isAbsolute(checkout)) return { error: "selfUpdate.checkout: 絶対パス（または ~/ 始まり）にしてください" };
+	const name = (value: unknown, key: string, fallback: string): string | { error: string } => {
+		if (value === undefined) return fallback;
+		if (typeof value !== "string" || value === "" || value.startsWith("-"))
+			return { error: `selfUpdate.${key}: 空でなく、- で始まらない文字列にしてください` };
+		return value;
+	};
+	const service = name(o.service, "service", "dle.service");
+	if (typeof service !== "string") return service;
+	const branch = name(o.branch, "branch", "main");
+	if (typeof branch !== "string") return branch;
+	return { ok: { checkout, service, branch } };
+}
+
+/** socketPath の解決。engine は config.json の値を優先して待ち受ける */
+export function resolveSocketPath(raw: Record<string, unknown>, home: string): string {
+	return typeof raw.socketPath === "string" ? raw.socketPath : socketPath(home);
+}
+
+/** trigger 専用。config.json の selfUpdate と socketPath だけを見る。throw せず、不正・無効は null */
+export function readSelfUpdateLenient(home = dleHome()): (SelfUpdateConfig & { socketPath: string }) | null {
+	try {
+		const raw = JSON.parse(readFileSync(path.join(home, "config.json"), "utf8")) as unknown;
+		if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+		const r = raw as Record<string, unknown>;
+		const checked = checkSelfUpdate(r.selfUpdate);
+		if (!checked || "error" in checked) return null;
+		return { ...checked.ok, socketPath: resolveSocketPath(r, home) };
+	} catch {
+		return null;
+	}
+}
+
 export function readToken(home = dleHome()): string {
 	if (process.env.DISCORD_BOT_TOKEN) return process.env.DISCORD_BOT_TOKEN.trim();
 	const envFile = path.join(home, ".env");
@@ -198,6 +247,8 @@ export function loadConfig(home = dleHome()): Config {
 		!(Array.isArray(dashRaw.allowedHosts) && dashRaw.allowedHosts.every((x) => typeof x === "string"))
 	)
 		errors.push("dashboard.allowedHosts: 文字列の配列にしてください");
+	const selfUpdate = checkSelfUpdate(raw.selfUpdate);
+	if (selfUpdate && "error" in selfUpdate) errors.push(selfUpdate.error);
 	let permissionMode: WorkerPermissionMode | null;
 	const pmRaw = (raw.worker as Record<string, unknown> | null | undefined)?.permissionMode;
 	if (pmRaw === undefined) permissionMode = DEFAULT_WORKER_PERMISSION_MODE;
@@ -251,7 +302,7 @@ export function loadConfig(home = dleHome()): Config {
 		modelWarnings: resolved.warnings,
 		legacyModels: { window: c.model, tick: w.model },
 		home,
-		socketPath: typeof raw.socketPath === "string" ? raw.socketPath : socketPath(home),
+		socketPath: resolveSocketPath(raw, home),
 		channelIds,
 		defaultChannelId: typeof raw.defaultChannelId === "string" ? raw.defaultChannelId : (channelIds[0] as string),
 		allowedUserIds: raw.allowedUserIds as string[],
@@ -295,6 +346,7 @@ export function loadConfig(home = dleHome()): Config {
 		},
 		board: { enabled: (raw.board as Record<string, unknown> | undefined)?.enabled !== false },
 		git: readGit(raw.git),
+		selfUpdate: selfUpdate && "ok" in selfUpdate ? selfUpdate.ok : null,
 		...(reactionEmoji !== undefined ? { reactionEmoji } : {}),
 		dashboard: {
 			enabled: dashRaw.enabled === true,

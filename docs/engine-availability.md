@@ -370,3 +370,32 @@ system 側を配置した場合は、1で照合した実運用 checkout のル�
 CLI checkout と Claude plugin は別の配布物です。plugin は[プラグインのリリース手順](plugin-release.md)に従う公開版が出た後に更新します。ローカルのインストール情報で版が選んだ公開版と一致し、installPath がその版を指すことを確認します。配布元と installPath の送信コード・unit・代表の skill/bin の各ファイルについて、二つの絶対パスを `stat -c '%s %n'` と `sha256sum` の引数に渡します。各ペアでサイズが非0で一致し、ハッシュも一致したら更新の照合は完了です。版・パス・ファイルが不明または不一致なら中止してください。
 
 実運用 checkout を更新する場合は、所有者が保守手順の順序で監視を止めてから更新します。systemd で動かす engine の計画再起動は、対象ユーザーの `dle.service` を使います。1の事前確認で稼働時刻・新しい MainPID・対象ソケットを読み、配備元照合で更新後の checkout と稼働版の一致を確認します。unit を再展開した場合は、5のファイル照合で配備物を確認します。必要な OK が出ない場合は中止し、照合が済んだら保守手順の順序で明示 Resume、新しい成功、復帰タイマーを確認します。
+
+### 自動反映
+
+worker の `harness-merge` がマージに成功した直後に、実運用 checkout を更新して engine を再起動できます。既定は無効で、`config.json` に実運用 checkout を書くと有効になります。
+
+```json
+{ "selfUpdate": { "checkout": "~/discord-loop-engine", "service": "dle.service", "branch": "main" } }
+```
+
+`service`（既定 `dle.service`）と `branch`（既定 `main`）は省略できます。`checkout` は絶対パスか `~/` 始まりで書きます。
+
+動作:
+
+1. マージした PR が `branch` 向けで、マージしたリポジトリが `checkout` の `origin` と同じときだけ、バックグラウンドで反映ジョブを始めます（それ以外は何もしません）。
+2. checkout が `branch` にいて、追跡ファイルに未コミットの変更が無く、`origin` へ fast-forward できるときだけ進めます（未追跡ファイルは数えません）。満たさないときは反映せず Discord に知らせます。
+3. `package.json` か `package-lock.json` が変わっていれば `npm ci --omit=dev` を実行します。失敗したら元のコミットに戻し、再起動せずに知らせます。
+4. `systemctl --user restart <service>` で engine だけを再起動します。`dle up` や tmux は使いません。
+5. 新しい MainPID の engine が CLI の hello に welcome を返し、10 秒後も同じ状態であることを確かめます。確かめられなければ元のコミットに戻して再起動し直し、知らせます。
+6. 成功したら「どのコミットからどのコミットへ」を知らせます。plugin の版が上がっていれば、plugin の更新と `dle restart` が必要なことも添えます（plugin は自動では更新しません）。
+
+影響範囲: 止まるのは engine だけです。停止から再接続までの数秒〜15 秒ほど、Discord の受信・投稿と台帳ツールが止まり、channel は 5 秒おきに繋ぎ直します。窓口と worker の tmux セッションは残ります。この前提のため、`KillMode=process` の配備でだけ有効にしてください。
+
+限界:
+
+- GitHub の画面でマージした分は拾いません（`harness-merge` の成功直後だけ）。
+- 動いているのは plugin 側の `harness-merge` です。plugin を更新するまで、新しい版の機能は働きません。
+- 通知は engine 経由です。再起動後に戻しても応答しないときは engine 経由では届かないため、webhook（設定時）と上記の死活監視の途絶通知に任せます。
+- 反映ジョブの記録は `~/.discord-loop-engine/self-update.log` にあります。
+- 自動反映では死活監視（Healthchecks）を止めません。再起動は数十秒で終わり、Grace の範囲に収まります。手動で更新するときは、上の手順どおり監視を止めてから行ってください。

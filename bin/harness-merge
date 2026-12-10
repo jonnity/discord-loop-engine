@@ -364,3 +364,5 @@ fi
 
 gh pr merge "$PR" "--$method" --match-head-commit "$head"
 "$SCRIPT_DIR/harness-phase" "$ISSUE" "done" --pr "$PR"
+# マージ済みなので、反映の起動に失敗しても終了コードは変えない（engine 自身のリポジトリで selfUpdate を設定したときだけ動く）
+node "$SCRIPT_DIR/../src/self-update.ts" trigger --pr "$PR" || echo "harness-merge: engine の自動反映を開始できませんでした" >&2

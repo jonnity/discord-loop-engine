@@ -1,18 +1,14 @@
 import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
-import { Socket } from "node:net";
 import path from "node:path";
-import { type ClientMessage, PROTOCOL_VERSION, send } from "./protocol.ts";
+import { type Attempt, probe, remainingTime } from "./engine-probe.ts";
 
-const IPC_TIMEOUT_MS = 3_000;
 const HTTP_TIMEOUT_MS = 8_000;
 const RUN_TIMEOUT_MS = 345_000;
 const RETRY_DELAYS_MS = [120_000, 180_000];
-const IPC_LINE_LIMIT = 4 * 1024;
 const HTTP_BODY_LIMIT = 64;
 const CREDENTIAL_LIMIT = 256;
 const PING_URL = /^https:\/\/hc-ping\.com\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
-type Attempt = "ok" | "retry" | "reject";
 type Result = "sent" | "configuration-error" | "socket-unavailable" | "ping-failed" | "interrupted";
 
 const exitCodes = { sent: 0, "configuration-error": 2, "socket-unavailable": 3, "ping-failed": 4 };
@@ -54,76 +50,6 @@ function readConfiguration() {
 	}
 	if (!directory || !path.isAbsolute(directory)) throw new Error();
 	return { socketPath, url: readCredential(directory), cwd: process.cwd() };
-}
-
-function remainingTime(duration: number) {
-	const monotonicEnd = performance.now() + duration;
-	const wallEnd = Date.now() + duration;
-	return () => Math.min(monotonicEnd - performance.now(), wallEnd - Date.now());
-}
-
-function isWelcome(line: Buffer): boolean {
-	try {
-		const msg: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(line));
-		return (
-			typeof msg === "object" &&
-			msg !== null &&
-			"type" in msg &&
-			msg.type === "welcome" &&
-			"role" in msg &&
-			msg.role === "cli" &&
-			"permissionRelay" in msg &&
-			typeof msg.permissionRelay === "boolean"
-		);
-	} catch {
-		return false;
-	}
-}
-
-function probe(socketPath: string, cwd: string, stop: AbortSignal): Promise<Attempt> {
-	return new Promise((resolve) => {
-		const socket = new Socket();
-		const line = Buffer.alloc(IPC_LINE_LIMIT);
-		const remaining = remainingTime(IPC_TIMEOUT_MS);
-		let size = 0;
-		const timer = setTimeout(() => finish("retry"), IPC_TIMEOUT_MS);
-
-		const abort = () => finish("retry");
-		function finish(result: Attempt) {
-			clearTimeout(timer);
-			stop.removeEventListener("abort", abort);
-			socket.destroy();
-			resolve(result);
-		}
-
-		socket.once("error", abort);
-		socket.once("close", abort);
-		socket.once("connect", () => {
-			if (stop.aborted || remaining() <= 0) {
-				finish("retry");
-				return;
-			}
-			const hello: ClientMessage = { type: "hello", protocol: PROTOCOL_VERSION, role: "cli", pid: process.pid, cwd };
-			send(socket, hello);
-		});
-		socket.on("data", (chunk: Buffer) => {
-			if (stop.aborted || remaining() <= 0) {
-				finish("retry");
-				return;
-			}
-			const newline = chunk.indexOf(10);
-			const length = newline < 0 ? chunk.length : newline;
-			if (size + length > line.length) {
-				finish("reject");
-				return;
-			}
-			chunk.copy(line, size, 0, length);
-			size += length;
-			if (newline >= 0) finish(isWelcome(line.subarray(0, size)) ? "ok" : "reject");
-		});
-		stop.addEventListener("abort", abort, { once: true });
-		socket.connect(socketPath);
-	});
 }
 
 async function ping(url: string, stop: AbortSignal): Promise<Attempt> {

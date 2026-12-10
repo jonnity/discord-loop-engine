@@ -1,6 +1,6 @@
 import "./isolate.ts";
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import {
 	copyFileSync,
 	existsSync,
@@ -1598,4 +1598,48 @@ test("T21: rollup が null・配列でない（値入りオブジェクト含む
 	];
 	for (const [raw, reason] of raws)
 		await withRequired(req, undefined, expectReject(reason), { env: { ROLLUP_RAW: JSON.stringify(raw) } });
+});
+
+// 自動反映（self-update trigger）。engine 自身のリポジトリで selfUpdate を設定したときだけ動く
+test("自動反映: config.json が無くても従来どおり 0 で、自動反映の文言を出さない", async () => {
+	const s = await featFixture();
+	try {
+		const r = await s.call("harness-merge", ["3", "--pr", "9"]);
+		assert.equal(r.code, 0, r.stderr);
+		assert.doesNotMatch(r.stdout + r.stderr, /自動反映/);
+	} finally {
+		rmSync(s.dir, { recursive: true, force: true });
+	}
+});
+
+test("自動反映: selfUpdate が無く他の設定が不正な config.json でも従来どおり 0", async () => {
+	const s = await featFixture();
+	try {
+		writeFileSync(path.join(s.dir, "config.json"), JSON.stringify({ allowedUserIds: ["1"] }));
+		const r = await s.call("harness-merge", ["3", "--pr", "9"]);
+		assert.equal(r.code, 0, r.stderr);
+		assert.doesNotMatch(r.stdout + r.stderr, /自動反映/);
+	} finally {
+		rmSync(s.dir, { recursive: true, force: true });
+	}
+});
+
+test("自動反映: 起動に失敗してもマージ済みなので harness-merge は 0 で、開始できなかったと知らせる", async () => {
+	const s = await featFixture();
+	try {
+		const checkout = path.join(s.dir, "checkout");
+		mkdirSync(checkout);
+		execFileSync("git", ["-C", checkout, "init", "-q"]);
+		execFileSync("git", ["-C", checkout, "remote", "add", "origin", "https://github.com/example/project.git"]);
+		writeFileSync(path.join(s.dir, "config.json"), JSON.stringify({ selfUpdate: { checkout } }));
+		mkdirSync(path.join(s.dir, "self-update.log"));
+		const r = await s.call("harness-merge", ["3", "--pr", "9"]);
+		assert.equal(r.code, 0, r.stderr);
+		assert.match(r.stderr, /開始できませんでした/);
+		// 別ブランチへのマージは対象外で、何も出さない
+		const other = await s.call("harness-merge", ["3", "--pr", "9"], { PR_BASE: "develop" });
+		assert.doesNotMatch(other.stderr, /開始できませんでした/);
+	} finally {
+		rmSync(s.dir, { recursive: true, force: true });
+	}
 });
