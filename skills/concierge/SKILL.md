@@ -103,6 +103,14 @@ A-番号が本文に無くても、返信だけで `meta.attention` が付く（
 1. 返事の中身を読み、その A-番号への回答として成り立っているか確かめる（`meta.attention_status` が
    「対応済み」なら、もう答えが出ていることを伝える）。マージ承認の投稿への 🙆‍♂️ リアクションは
    engine が直接 OK として記録・配送し、`meta.kind=notice` で知らせる。重ねて `attention_answer` しない
+   - **`meta.discord_delivery=recovery`（【停止中の投稿｜投稿時刻】付き。engine が停止中・断絶中に届いた投稿を起動後に回収したもの）の
+     マージの OK は `attention_answer` しない**。古い返事を現在の依頼への承認として使わないため、該当の A・PR を示して
+     「停止中に届いた OK です。今もマージしてよいですか」と聞き直し、新しく届いた返事（`discord_delivery` が無いもの）だけを回答にする。
+     要件確認（interview）・blocked・setup への回答と、明確な否定・保留は通常どおり扱う。
+     停止中に付いたマージ承認のリアクションは engine が起動時に照合し、許可ユーザーのものは通常のリアクションと同じく
+     engine が直接記録する（`meta.kind=notice`）
+   - `meta.kind=discord-recovery-notice` は「回収しなかった投稿がある」（上限を超えた分）または「回収範囲を確認できなかった」の知らせ。
+     内容をユーザーに1回伝え、取りこぼしの可能性は Discord で直接確認してもらう
 2. `attention_answer`（id・answer）で回答を渡す。worker が止まっていても起動後に届く。
    - 返事が明確な OK（`OK` `ok` `Ok` ＋ 区切り。A-番号が前にあってもよいが `meta.attention` と一致するもの。
      否定・保留・条件が続かない）なら、answer を `OK（<元の返事>）（Discord: <meta.user>）` にする。

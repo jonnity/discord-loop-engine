@@ -24,6 +24,8 @@ import { fileURLToPath } from "node:url";
 import { CodexWakeMonitor, type CodexWakeTarget, listPanes, observeTarget, readHeartbeat } from "./codex-wake.ts";
 import { type Config, DEFAULT_FORCE_MAX_TOKENS } from "./config.ts";
 import { isLoopbackHost, startDashboard } from "./dashboard.ts";
+import { type InboxStore, InboxStore as InboxStoreImpl } from "./discord-inbox.ts";
+import { Recovery, type RecoveryDeps } from "./discord-recovery.ts";
 import { isObject, parseStrictJson } from "./harness-json.ts";
 import { resolveModels, validateModels } from "./harness-models.ts";
 import {
@@ -49,7 +51,7 @@ import {
 } from "./projects.ts";
 import { type ClientMessage, lineReader, type Meta, PROTOCOL_VERSION, type Role, send } from "./protocol.ts";
 import { checkHandoff, checkNextText, type NextTextRule, type RefreshReason } from "./refresh.ts";
-import type { DiscordApi } from "./rest.ts";
+import type { DiscordApi, RecoveryApi } from "./rest.ts";
 import {
 	codePoints,
 	DEFAULT_REACTION_EMOJI,
@@ -58,6 +60,7 @@ import {
 	isOkEmoji,
 	type PostHeading,
 	parseReaction,
+	type RouteResult,
 	route,
 	sanitizeUser,
 } from "./route.ts";
@@ -201,6 +204,8 @@ export interface EngineOptions {
 	boardDebounceMs?: number;
 	wakeNow?: () => number;
 	wakeWall?: () => number;
+	/** 停止中の投稿の回収の差し替え口（試験用）。rest が回収用 GET（recoveryGet）を持つときだけ有効になる */
+	recovery?: Partial<Pick<RecoveryDeps, "mono" | "sleep" | "setTimer" | "clearTimer">> & { file?: string };
 }
 
 type WakeProject = { name: string; repo: string; cwd: string; tmuxSession?: string };
@@ -254,6 +259,11 @@ export class Engine {
 	private phasePending = new Map<string, PhaseBoundary & { timer: ReturnType<typeof setTimeout> }>();
 	private phaseGeneration = new Map<string, number>();
 	private phaseController = new AbortController();
+	// 停止中の投稿の回収（#106）。rest が回収用 GET を持たないとき（試験の代役など）は無効で、従来の受信経路のまま
+	private inbox: InboxStore | null = null;
+	private inboxReady: Promise<void> | null = null;
+	private recovery: Recovery | null = null;
+	private recoveryOpts: EngineOptions["recovery"];
 
 	constructor(o: EngineOptions) {
 		this.config = o.config;
@@ -264,6 +274,7 @@ export class Engine {
 		this.exec = o.exec ?? defaultRun;
 		this.wakeNow = o.wakeNow ?? (() => performance.now());
 		this.wakeWall = o.wakeWall ?? Date.now;
+		this.recoveryOpts = o.recovery;
 		this.supervisor?.observeWake?.((send) => this.onWakeSent(send));
 		this.boardDebounceMs = o.boardDebounceMs ?? 3000;
 		this.gateway = o.gatewayFactory({
@@ -276,6 +287,9 @@ export class Engine {
 			onReady: (user) => {
 				this.botUserId = user?.id ?? null;
 				this.writeStatus();
+				// 走査の世代の置き換えは READY の同期処理の中で行う（後続の受信より先に位置の状態を戻すため）
+				if (this.recovery) this.recovery.onReady(this.botUserId);
+				else this.inboxReady?.then(() => this.recovery?.onReady(this.botUserId));
 			},
 			onFatal: (reason) => {
 				this.log(`engine: Discord に接続できません: ${reason}`);
@@ -305,6 +319,7 @@ export class Engine {
 		});
 		// 同じマシンの他ユーザーから注入されないよう、ソケットは本人だけが読み書きできるようにする
 		chmodSync(this.config.socketPath, 0o600);
+		this.initRecovery();
 		this.gateway.start();
 		await this.startDashboard();
 		this.writeStatus();
@@ -316,6 +331,37 @@ export class Engine {
 		this.log(
 			`engine: 自動コンテキスト整理 concierge: ${c.enabled ? `${c.maxTokens / 1000}k / ${c.maxEvents} 件` : "無効"}、worker: ${w.enabled ? `${w.maxTokens / 1000}k` : "無効"}`,
 		);
+	}
+
+	private initRecovery() {
+		if (typeof (this.rest as Partial<RecoveryApi>).recoveryGet !== "function") return;
+		const file = this.recoveryOpts?.file ?? path.join(this.config.home, "discord-inbox.json");
+		this.inboxReady = InboxStoreImpl.open(file, this.log).then((store) => {
+			this.inbox = store;
+			if (!store.persistent)
+				this.log(`engine: 受信記録を使えません（${store.loadError}）。停止中の投稿の回収を行いません`);
+			this.recovery = new Recovery({
+				api: this.rest as unknown as RecoveryApi,
+				store,
+				log: this.log,
+				...this.recoveryOpts,
+				hooks: {
+					channelIds: () => this.config.channelIds,
+					allowedUserIds: () => this.config.allowedUserIds,
+					classify: (m) => this.routeMessage(m, new Map()),
+					deliver: (m, r, postedMs) => this.deliverRecovered(m, r, postedMs),
+					notice: (_kind, text, meta) => {
+						if (this.deliver("concierge", text, meta) !== "held") this.remember(`システム: ${text.split("\n")[0]}`);
+					},
+					reactions: {
+						targets: () => this.reactionTargets(),
+						emoji: () => this.reactionEmoji(),
+						apply: (id, userId, name, messageId) => this.applyRecoveredReaction(id, userId, name, messageId),
+					},
+				},
+			});
+		});
+		this.inboxReady.catch((e: Error) => this.log(`engine: 受信記録の初期化に失敗 ${e.message}`));
 	}
 
 	/** ダッシュボードの失敗で engine（Discord 中継が本体）を止めない */
@@ -347,6 +393,7 @@ export class Engine {
 		for (const name of this.workTargets.keys()) this.supervisor?.cancelPeriodicWake?.(name);
 		for (const finish of this.workLogs.values()) finish({ result: "stopped" });
 		await this.workPoll;
+		this.recovery?.stop();
 		this.gateway.stop();
 		await this.dashboard?.close();
 		this.dashboard = null;
@@ -567,14 +614,20 @@ export class Engine {
 	}
 
 	// --- Discord から ---------------------------------------------------------------------
-	async onDiscordMessage(d: DiscordMessage) {
-		const r = route(d, {
+	private routeMessage(d: DiscordMessage, pendingPermissions: Map<string, string>) {
+		return route(d, {
 			botUserId: this.botUserId,
 			allowedUserIds: this.config.allowedUserIds,
 			channelIds: this.config.channelIds,
-			pendingPermissions: this.pendingPermissions,
+			pendingPermissions,
 			attentionOfMessage: (id) => this.ledger.attentionByMessageId(id)?.id,
 		});
+	}
+
+	async onDiscordMessage(d: DiscordMessage) {
+		// 回収の状態の読込み中に届いた受信は、読込みが終わってから届いた順に処理する
+		if (this.inboxReady) await this.inboxReady.catch(() => {});
+		const r = this.routeMessage(d, this.pendingPermissions);
 		if (r.action === "ignore") return;
 		if (r.action === "permission") {
 			this.pendingPermissions.delete(r.request_id);
@@ -590,7 +643,28 @@ export class Engine {
 			await this.rest.react(d.channel_id, d.id, r.behavior === "allow" ? "✅" : "🚫").catch(() => {});
 			return;
 		}
-		// 返事先の A-番号が分かっていれば、窓口が迷わないよう依頼の中身も添える
+		// 回収で既に届けた投稿・重複した受信は、もう一度渡さない（保存してから配送する）
+		if (this.inbox && r.action === "deliver") {
+			if (this.inbox.receive(d) === "dup") return;
+			await this.inbox.persist();
+		}
+		const { content, meta } = this.withAttentionContext(r);
+		const how = this.deliver("concierge", content, meta);
+		// /clear の最中に届いたものは、この後そのまま渡すので直近のやり取りには入れない（二重になるため）
+		if (how !== "held") this.remember(`ユーザー: ${d.content}`);
+		if (how === "queued") {
+			await this.post("窓口", "窓口が起動していないため、起動したら渡します。", {
+				channelId: d.channel_id,
+				replyTo: d.id,
+				heading: { icon: "ℹ️", label: "受付" },
+			});
+			return;
+		}
+		await this.rest.react(d.channel_id, d.id, "👀").catch(() => {});
+	}
+
+	/** 返事先の A-番号が分かっていれば、窓口が迷わないよう依頼の中身も添える */
+	private withAttentionContext(r: Extract<RouteResult, { action: "deliver" }>) {
 		const meta = { ...r.meta };
 		const att = meta.attention ? this.ledger.attention().find((a) => a.id === meta.attention) : undefined;
 		let content = r.content;
@@ -612,18 +686,53 @@ export class Engine {
 			if (replied) meta.project = replied.project; // 見出しが読めない返信先でも project を補う
 			content += `\n\n${describe("返信先", meta.reply_attention)}\n${describe("本文の", meta.text_attention)}\nどちらの A への回答か確認が必要です。`;
 		}
-		const how = this.deliver("concierge", content, meta);
-		// /clear の最中に届いたものは、この後そのまま渡すので直近のやり取りには入れない（二重になるため）
-		if (how !== "held") this.remember(`ユーザー: ${d.content}`);
-		if (how === "queued") {
-			await this.post("窓口", "窓口が起動していないため、起動したら渡します。", {
-				channelId: d.channel_id,
-				replyTo: d.id,
-				heading: { icon: "ℹ️", label: "受付" },
-			});
-			return;
+		return { content, meta };
+	}
+
+	/**
+	 * 回収した投稿を窓口へ渡す。通常の受信と同じ route を通った結果に、停止中の投稿であることと元の投稿時刻だけを足す。
+	 * 窓口はマージの OK を聞き直す（この文章からは回答を記録しない）。👀 や不在の返信は出さない。
+	 */
+	private deliverRecovered(d: DiscordMessage, r: Extract<RouteResult, { action: "deliver" }>, postedMs: number) {
+		const { content, meta } = this.withAttentionContext(r);
+		const at = new Date(postedMs).toISOString();
+		const how = this.deliver("concierge", `【停止中の投稿｜${at}】\n${content}`, {
+			...meta,
+			discord_delivery: "recovery",
+			discord_posted_at: at,
+		});
+		if (how !== "held") this.remember(`ユーザー（停止中の投稿 ${at}）: ${d.content}`);
+	}
+
+	/** 回収で照合する、回答待ちの merge 依頼と通知メッセージ（既定チャンネルのもの） */
+	private reactionTargets() {
+		return this.ledger
+			.attention()
+			.filter((a) => a.status === "open" && a.kind === "merge")
+			.map((a) => ({
+				attention: a.id,
+				channelId: this.config.defaultChannelId,
+				messageIds: (a.messageIds ?? [a.messageId]).filter((x): x is string => typeof x === "string" && x !== ""),
+			}))
+			.filter((t) => t.messageIds.length > 0);
+	}
+
+	/**
+	 * 停止中に付いていたリアクションを、ライブのリアクションと同じ照合（許可ユーザー・未回答の merge・設定の絵文字）を通して
+	 * 承認に使う（Issue #106 の要件メモ A-1050）。マージの現 head・CI・最新依頼との照合は従来どおり下流（harness-merge）で行う。
+	 */
+	private async applyRecoveredReaction(attention: string, userId: string, userName: string, messageId: string) {
+		const a = this.ledger.attention().find((x) => x.id === attention);
+		if (!a || a.status !== "open" || a.kind !== "merge") return false;
+		if (!this.config.allowedUserIds.includes(userId)) return false;
+		if (!(a.messageIds ?? [a.messageId]).includes(messageId)) return false;
+		try {
+			await this.approveByReaction(a, userId, userName, messageId, true);
+		} catch (e) {
+			this.log(`engine: 回収したリアクションを適用できません ${attention} ${(e as Error).message.slice(0, 120)}`);
+			return false;
 		}
-		await this.rest.react(d.channel_id, d.id, "👀").catch(() => {});
+		return true;
 	}
 
 	private async onPermissionRequest(s: Session, msg: Extract<ClientMessage, { type: "permission_request" }>) {
@@ -1502,16 +1611,32 @@ export class Engine {
 		if (a.kind !== "merge") return ignore("not-eligible");
 		// ここから answerAttention の最初の文（同期の resolveAttention）までに await を挟まない。
 		// 挟むと同時の反応や文字の回答と二重に答えうる
-		const user = sanitizeUser(ev.userName, ev.userId);
+		await this.approveByReaction(a, ev.userId, ev.userName, ev.messageId, false);
+	}
+
+	private async approveByReaction(
+		a: Attention,
+		userId: string,
+		userName: string,
+		messageId: string,
+		recovered: boolean,
+	) {
+		const user = sanitizeUser(userName, userId);
 		await this.answerAttention(a.id, `OK（Discord リアクション: ${user}）`);
-		this.log(`engine: ${a.id} を OK として受け付けました（リアクション・user=${ev.userId}）`);
+		this.log(
+			`engine: ${a.id} を OK として受け付けました（リアクション${recovered ? "・停止中に付いたものを起動時に確認" : ""}・user=${userId}）`,
+		);
 		const notice = `[${a.project}] ${a.id} を Discord のリアクションで OK として受け付けました。あなたから attention_answer する必要はありません`;
 		if (this.deliver("concierge", notice, { kind: "notice", attention: a.id, project: a.project }) !== "held")
 			this.remember(notice);
-		await this.post(a.project, `${a.id} を OK として受け付けました（${user}・Discord リアクション）`, {
-			replyTo: ev.messageId,
-			heading: { icon: "ℹ️", label: "受付" },
-		}).catch((e: Error) => this.log(`engine: ${a.id} の受付投稿に失敗 ${e.message.slice(0, 120)}`));
+		await this.post(
+			a.project,
+			`${a.id} を OK として受け付けました（${user}・Discord リアクション${recovered ? "・停止中に付いていたものを確認" : ""}）`,
+			{
+				replyTo: messageId,
+				heading: { icon: "ℹ️", label: "受付" },
+			},
+		).catch((e: Error) => this.log(`engine: ${a.id} の受付投稿に失敗 ${e.message.slice(0, 120)}`));
 	}
 
 	private async answerAttention(id: string, answer: string) {

@@ -1151,10 +1151,10 @@ test("T6: 窓口は強制しない（concierge の refresh に強制の閾値は
 
 // --- T9: 実の channel・CLI・socket で通す ---------------------------------------------------------
 
-test("T9: 実 socket で protocol 3 だけが繋がり、refresh_checkpoint は worker のツール一覧にだけ出る", async () => {
+test("T9: 実 socket で protocol 4 だけが繋がり、refresh_checkpoint は worker のツール一覧にだけ出る", async () => {
 	const c = await start();
 	try {
-		assert.equal(PROTOCOL_VERSION, 3);
+		assert.equal(PROTOCOL_VERSION, 4);
 		const old = net.connect(path.join(c.home, "engine.sock"));
 		const got: Record<string, unknown>[] = [];
 		old.on(
@@ -1162,7 +1162,7 @@ test("T9: 実 socket で protocol 3 だけが繋がり、refresh_checkpoint は 
 			lineReader<Record<string, unknown>>((m) => got.push(m)),
 		);
 		await new Promise<void>((r) => old.once("connect", () => r()));
-		old.write(`${JSON.stringify({ type: "hello", protocol: 2, role: "cli", pid: 1, cwd: "/" })}\n`);
+		old.write(`${JSON.stringify({ type: "hello", protocol: 3, role: "cli", pid: 1, cwd: "/" })}\n`);
 		await until(() => got.length > 0);
 		assert.equal(got[0]?.type, "error");
 		assert.match(String(got[0]?.message), /バージョンが合いません/);
