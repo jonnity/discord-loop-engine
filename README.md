@@ -1053,6 +1053,7 @@ RUNNER_REMOVE
 | `permissionRelay` | `false` | 許可の確認に Discord から `yes <id>` で答えられるようにする |
 | `board.enabled` | `true` | ボードのピン留め |
 | `dashboard` | 無効 / `127.0.0.1` / 4870 / `[]` | 読み取り専用の Web ダッシュボード（「Web で見る」の節）。`enabled`・`host`・`port`・`allowedHosts` |
+| `selfUpdate` | 無効 | マージした変更を、動いている engine に自動で反映する（[engine の可用性](docs/engine-availability.md#自動反映)）。`{ "checkout": "~/discord-loop-engine" }` のように実運用 checkout を書くと有効（`service` 既定 `dle.service`・`branch` 既定 `main`） |
 
 文脈量は Claude Code の `~/.claude/sessions/<pid>.json` と会話ログの最後の usage
 （入力＋キャッシュ作成＋キャッシュ読取）から取得する。取得できない場合は画面の `~Nk uncached`、

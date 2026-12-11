@@ -8,7 +8,8 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { CONFIG_TEMPLATE, loadConfig } from "../src/config.ts";
+import { CONFIG_TEMPLATE, loadConfig, readSelfUpdateLenient } from "../src/config.ts";
+import { socketPath } from "../src/protocol.ts";
 
 function load(extra: Record<string, unknown>) {
 	const home = mkdtempSync(path.join(os.tmpdir(), "dle-config-"));
@@ -220,4 +221,79 @@ test("T1: forceMaxTokens の不正な明示値は黙って既定へ戻さず、�
 			/worker\.refresh\.forceMaxTokens/,
 			JSON.stringify(value),
 		);
+});
+
+function withHome(raw: unknown, fn: (home: string) => void) {
+	const home = mkdtempSync(path.join(os.tmpdir(), "dle-config-su-"));
+	try {
+		if (raw !== undefined)
+			writeFileSync(path.join(home, "config.json"), typeof raw === "string" ? raw : JSON.stringify(raw));
+		fn(home);
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+	}
+}
+const base = { channelIds: ["1"], allowedUserIds: ["2"] };
+
+test("selfUpdate: 未設定と null は無効（厳格・緩い読みの両方）", () => {
+	for (const extra of [{}, { selfUpdate: null }])
+		withHome({ ...base, ...extra }, (home) => {
+			assert.equal(loadConfig(home).selfUpdate, null);
+			assert.equal(readSelfUpdateLenient(home), null);
+		});
+});
+
+test("selfUpdate: 正しい値は既定（dle.service・main）を補い、~/ を展開する", () => {
+	withHome({ ...base, selfUpdate: { checkout: "~/dle" } }, (home) => {
+		const want = { checkout: path.join(os.homedir(), "dle"), service: "dle.service", branch: "main" };
+		assert.deepEqual(loadConfig(home).selfUpdate, want);
+		assert.deepEqual(readSelfUpdateLenient(home), { ...want, socketPath: socketPath(home) });
+	});
+	withHome({ ...base, selfUpdate: { checkout: "/opt/dle", service: "x.service", branch: "release" } }, (home) => {
+		assert.deepEqual(loadConfig(home).selfUpdate, { checkout: "/opt/dle", service: "x.service", branch: "release" });
+	});
+});
+
+test("selfUpdate: 不正な値は loadConfig が throw し、緩い読みは null", () => {
+	const bad: unknown[] = [
+		[],
+		"x",
+		1,
+		{},
+		{ checkout: 1 },
+		{ checkout: "" },
+		{ checkout: "rel/path" },
+		{ checkout: "~" },
+		{ checkout: "~user/x" },
+		{ checkout: "/a", service: 1 },
+		{ checkout: "/a", service: "" },
+		{ checkout: "/a", service: "-x" },
+		{ checkout: "/a", branch: 1 },
+		{ checkout: "/a", branch: "" },
+		{ checkout: "/a", branch: "-x" },
+	];
+	for (const selfUpdate of bad)
+		withHome({ ...base, selfUpdate }, (home) => {
+			assert.throws(() => loadConfig(home), /selfUpdate/);
+			assert.equal(readSelfUpdateLenient(home), null);
+		});
+});
+
+test("selfUpdate: config.json が無い・壊れている・他の設定が不正でも緩い読みは throw しない", () => {
+	withHome(undefined, (home) => assert.equal(readSelfUpdateLenient(home), null));
+	withHome("{broken", (home) => assert.equal(readSelfUpdateLenient(home), null));
+	withHome({ selfUpdate: { checkout: "/a" } }, (home) => {
+		assert.throws(() => loadConfig(home));
+		assert.equal(readSelfUpdateLenient(home)?.checkout, "/a");
+	});
+});
+
+test("selfUpdate: socketPath は config.json の値を優先し、loadConfig と一致する", () => {
+	withHome({ ...base, socketPath: "/tmp/x/custom.sock", selfUpdate: { checkout: "/a" } }, (home) => {
+		assert.equal(readSelfUpdateLenient(home)?.socketPath, "/tmp/x/custom.sock");
+		assert.equal(loadConfig(home).socketPath, "/tmp/x/custom.sock");
+	});
+	withHome({ ...base, selfUpdate: { checkout: "/a" } }, (home) => {
+		assert.equal(readSelfUpdateLenient(home)?.socketPath, loadConfig(home).socketPath);
+	});
 });
