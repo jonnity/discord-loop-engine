@@ -33,7 +33,27 @@ export interface DiscordApi {
 	react(channelId: string, messageId: string, emoji: string): Promise<unknown>;
 }
 
-export class Rest implements DiscordApi {
+/** 回収専用の GET の結果。失敗の分類は呼び出し側（discord-recovery）が行う */
+export interface RecoveryResponse {
+	status: number;
+	date: string | null;
+	age: string | null;
+	/** 429 の待ち秒（Retry-After ヘッダーか retry_after）。不正値は NaN */
+	retryAfter: number | null;
+	global: boolean;
+	body: unknown;
+	/** 2xx なのに本文を JSON として読めない / 大きすぎる */
+	bodyError?: "json" | "size";
+}
+
+/** 回収用の GET。送信キューとは独立で、期限・abort を持つ（既存の送信 API とは待機を共有しない） */
+export interface RecoveryApi {
+	recoveryGet(route: string, opts: { signal: AbortSignal; timeoutMs: number }): Promise<RecoveryResponse>;
+}
+
+const MAX_RECOVERY_BODY = 2 * 1024 * 1024;
+
+export class Rest implements DiscordApi, RecoveryApi {
 	private token: string;
 	private fetchImpl: typeof fetch;
 	private sleep: (ms: number) => Promise<void>;
@@ -119,5 +139,74 @@ export class Rest implements DiscordApi {
 
 	channel(channelId: string) {
 		return this.request("GET", `/channels/${channelId}`) as Promise<DiscordChannel>;
+	}
+
+	async recoveryGet(route: string, opts: { signal: AbortSignal; timeoutMs: number }): Promise<RecoveryResponse> {
+		const signal = AbortSignal.any([opts.signal, AbortSignal.timeout(opts.timeoutMs)]);
+		// fetch が signal を無視しても待機を解放するため、abort との競走にする
+		const aborted = new Promise<never>((_, reject) => {
+			const fail = () => reject(signal.reason ?? new Error("aborted"));
+			if (signal.aborted) fail();
+			else signal.addEventListener("abort", fail, { once: true });
+		});
+		aborted.catch(() => {});
+		const work = async (): Promise<RecoveryResponse> => {
+			const res = await this.fetchImpl(`${API}${route}`, {
+				method: "GET",
+				headers: { Authorization: `Bot ${this.token}`, "User-Agent": "DiscordBot (discord-loop-engine, 0.1)" },
+				cache: "no-store",
+				redirect: "error",
+				signal,
+			});
+			let text = "";
+			let bodyError: RecoveryResponse["bodyError"];
+			const len = Number(res.headers.get("content-length"));
+			if (Number.isFinite(len) && len > MAX_RECOVERY_BODY) {
+				bodyError = "size";
+				await res.body?.cancel().catch(() => {});
+			} else if (res.body) {
+				const reader = res.body.getReader();
+				const chunks: Uint8Array[] = [];
+				let total = 0;
+				for (;;) {
+					const { done, value } = await reader.read();
+					if (done) break;
+					total += value.byteLength;
+					if (total > MAX_RECOVERY_BODY) {
+						bodyError = "size";
+						await reader.cancel().catch(() => {});
+						break;
+					}
+					chunks.push(value);
+				}
+				if (!bodyError) text = Buffer.concat(chunks).toString("utf8");
+			}
+			let body: unknown = null;
+			if (!bodyError && text) {
+				try {
+					body = JSON.parse(text);
+				} catch {
+					if (res.ok) bodyError = "json";
+				}
+			}
+			let retryAfter: number | null = null;
+			if (res.status === 429) {
+				const h = res.headers.get("retry-after");
+				const b = body as { retry_after?: unknown } | null;
+				const v = h !== null ? Number(h) : typeof b?.retry_after === "number" ? b.retry_after : Number.NaN;
+				retryAfter = v;
+			}
+			const globalBody = (body as { global?: unknown } | null)?.global === true;
+			return {
+				status: res.status,
+				date: res.headers.get("date"),
+				age: res.headers.get("age"),
+				retryAfter,
+				global: res.headers.get("x-ratelimit-global") !== null || globalBody,
+				body,
+				...(bodyError ? { bodyError } : {}),
+			};
+		};
+		return Promise.race([work(), aborted]);
 	}
 }

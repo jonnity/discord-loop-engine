@@ -325,7 +325,7 @@ A の取下げは保証しません。架空回答・台帳直接編集で取り
 tick ごとに無条件でコメント・通知・A を増やしません。長い変換は呼出し側 timeout を延長します。
 SIGKILL/親の無信号終了では trap の回収保証はありません。
 
-更新時は engine・plugin・CLI・worker を揃えて再起動します。protocol は3です（notify の引数と結果、worker 用の `refresh_checkpoint` を足したため。2の接続元は hello で拒否される）。既存の先頭 message_id/A 出力は互換です。
+更新時は engine・plugin・CLI・worker を揃えて再起動します。protocol は4です（停止中の投稿の回収で、窓口へ渡す属性と窓口の扱いを足したため。3の接続元は hello で拒否される。それ以前は notify の引数と結果、worker 用の `refresh_checkpoint` を足したため。2の接続元は hello で拒否される）。既存の先頭 message_id/A 出力は互換です。
 旧 engine の不完全 receipt を成功扱いしません。認証 login を変えた場合は新 login で再依頼します。
 
 | 受け入れ条件 | 自動確認 | 人の確認 |
@@ -1098,6 +1098,27 @@ engine と窓口/worker を再起動してください。設定の変更にも e
 配布には[リリース規約](docs/plugin-release.md)に従う所有者の別リリース PR が必要です。
 稼働窓口が新しい[窓口スキル](skills/concierge/SKILL.md)と channel instructions を読み込んだことを確認してください。
 
+### 停止中の投稿の回収
+
+engine が止まっていた間（や、スリープ明けなどで Gateway が新しいセッションを張り直すまでの間）に、許可ユーザーが
+監視中のチャンネル（設定の `channelIds` に列挙したチャンネル・スレッドと、受信したことのある許可ユーザーとの DM）へ
+投稿した文章を、起動後・再接続後に Discord の履歴から取り戻して窓口に渡します。
+
+- 「前回受け取った位置」を `~/.discord-loop-engine/discord-inbox.json` に保存します（engine だけが書きます。既存の台帳・outbox の形式は変わりません）。
+  導入後の最初の起動では回収せず、位置だけを置きます。
+- 範囲は「保存した位置」と「Discord の時刻で直近24時間」の新しい方より後です。回収で窓口に渡す件数は、直近24時間の合計で最大50件です。
+  Gateway が READY の時点で境界にした ID（Discord の HTTP `Date` から作り、ホストの時計は使わない）より新しい投稿は、
+  通常の受信に任せるので件数に数えません。
+- 回収した投稿は `【停止中の投稿｜投稿時刻】` を付けて届き、`meta.discord_delivery=recovery` が付きます。
+  本人確認（`verified=owner`）は通常の受信と同じ基準（現投稿の `user_id` と `chat_id` の一致）です。
+  同じ投稿が Gateway からも届いても、窓口へ渡すのは一度だけです。
+- 範囲や件数を超えた分は「回収しなかった投稿がある」、履歴を確かめきれなかった範囲（権限不足・応答の異常・時間やページ数の上限・
+  一時的な失敗）は「回収範囲を確認できなかった」として窓口に1回知らせます。一時的な失敗は 1・5・15 分後、以後60分ごとに再試行します。
+- 回収した文章のマージの OK は、窓口が現在の依頼について聞き直します（古い返事を承認に使わないため）。要件確認などの回答は通常どおりです。
+- 停止中に付いた 🙆‍♂️ は、未回答の merge の依頼について起動時・再接続時に照合し、許可ユーザーのものを通常のリアクションと同じく承認として記録します
+  （マージの現 head・CI・最新の依頼との照合は従来どおり worker 側で行います。Issue #106 の合意 A-1050）。
+- 受信記録が壊れているときは元のファイルを残して回収を行わず、通常の受信は続けます（窓口に知らせます）。
+
 ### phase 遷移直後の強制整理
 
 idle 整理（上記）は worker が待機に入らないと動かない。harness worker が `harness-phase` で実際にフェーズを変えた直後は、
@@ -1117,7 +1138,7 @@ idle 整理（上記）は worker が待機に入らないと動かない。harn
   `expected`（worker が読んだ現在の `next`）と現在値の一致を確かめる。窓口が先に書いた指示は上書きせず、一致しなければ何も書かない
 - 診断: `DLE_HOME/refresh/decisions` に `trigger: "phase"`・`thresholdTokens` つきで1機会につき1行。`trigger` の無い旧行は idle として読む。
   next・handoff の本文・hash・パス・ticket は保存しない
-- 配布: engine・plugin・CLI・worker の版を揃える必要がある（protocol 3）。更新・再起動は本人が安全な時機に行う。
+- 配布: engine・plugin・CLI・worker の版を揃える必要がある（protocol 4）。更新・再起動は本人が安全な時機に行う。
   強制だけを止めるには `worker.refresh.forceMaxTokens: 0`。idle の観測（3日）と前後7日の cache read 比較は、実装・マージを待たせない並行の運用確認
 
 
@@ -1483,6 +1504,7 @@ board.md               ボード
 journal/2026-10-22.md  起きたことの時系列
 learnings/             自己改善（failures.jsonl・rules.md）
 outbox/                起動していないセッション宛ての指示（起動したら渡す）
+discord-inbox.json     Discord で受け取った位置と受信済みの記録（停止中の投稿の回収用）
 projects/<名前>/       プロジェクトごとの設定（harness.json）と確認待ちの案
 ```
 
@@ -1657,7 +1679,7 @@ SIGKILL・マシン停止後は、使用した TMPDIR の一時領域と残る�
 | DLE_HOME の兄弟配置で Bot 用 .env を祖先から外す | `test/worktrees.test.ts` W1/W2 | symlink・他の祖先の .env |
 | WT 内でも main 設定/.env、実行 cwd は WT | `tests/harness/worktrees.sh` W8、config/gate/notify | 各 notify.envFiles・秘密ファイル |
 | 信号時は trap 回収と128+nに限定 | `test/harness-gate.test.ts` G6（各信号3回） | SIGKILL、子孫、回収の遅延 |
-| engine/channel の通信形式・必須項目を維持 | `test/engine.test.ts`、PROTOCOL_VERSION=3（`test/refresh-phase.test.ts`） | plugin 更新と実 engine/worker 再起動後の確認 |
+| engine/channel の通信形式・必須項目を維持 | `test/engine.test.ts`、PROTOCOL_VERSION=4（`test/refresh-phase.test.ts`） | plugin 更新と実 engine/worker 再起動後の確認 |
 
 ### 設計品質チェックリストとレビュー
 
