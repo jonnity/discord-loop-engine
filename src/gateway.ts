@@ -66,6 +66,7 @@ export class Gateway {
 	private heartbeat: Timer | null = null;
 	private heartbeatStart: Timer | null = null;
 	private helloTimer: Timer | null = null;
+	private reconnectTimer: Timer | null = null;
 	private helloReceived = false;
 	private acked = true;
 	private stopped = false;
@@ -101,10 +102,17 @@ export class Gateway {
 
 	stop() {
 		this.stopped = true;
+		this.connected = false;
 		this.stopHeartbeat();
 		this.timers.clearTimeout(this.helloTimer);
+		this.timers.clearTimeout(this.reconnectTimer);
+		this.helloTimer = null;
+		this.reconnectTimer = null;
+		// close の完了を待つ間に、終了済みの Gateway が受信を続けないようにする。
+		const old = this.ws;
+		this.ws = null;
 		try {
-			this.ws?.close(1000);
+			old?.close(1000);
 		} catch {}
 	}
 
@@ -253,7 +261,10 @@ export class Gateway {
 		if (this.stopped) return;
 		const wait = this.backoffMs;
 		this.backoffMs = Math.min(this.backoffMs * 2, 60_000);
-		this.timers.setTimeout(() => this.connect(resume), wait);
+		this.reconnectTimer = this.timers.setTimeout(() => {
+			this.reconnectTimer = null;
+			if (!this.stopped) this.connect(resume);
+		}, wait);
 	}
 
 	private handleClose(ws: WsLike, code: number) {

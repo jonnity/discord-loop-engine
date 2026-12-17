@@ -166,3 +166,21 @@ test("接続に失敗して error だけが来ても再接続する（close を�
 	FakeWS.instances.at(-2)?.serverClose(1006);
 	assert.equal(FakeWS.instances.length, count + 1);
 });
+
+test("停止後は古い Gateway の受信と予約済みの再接続を無視する", () => {
+	const active = setup();
+	const first = active.ws();
+	first.emit(hello);
+	first.emit(ready(1));
+	active.gw.stop();
+	assert.equal(first.closedWith, 1000);
+	assert.equal(active.gw.connected, false);
+	first.emit({ op: 0, s: 2, t: "MESSAGE_CREATE", d: { id: "late" } });
+	assert.deepEqual(active.received, []);
+
+	const retry = setup();
+	retry.ws().fail();
+	retry.gw.stop();
+	retry.fireLast();
+	assert.equal(FakeWS.instances.length, 1);
+});

@@ -7,18 +7,16 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
 	accessSync,
-	chmodSync,
 	constants,
 	existsSync,
 	mkdirSync,
 	readdirSync,
 	readFileSync,
 	statSync,
-	unlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { lstat, open } from "node:fs/promises";
-import net, { type Socket } from "node:net";
+import type { Socket } from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { CodexWakeMonitor, type CodexWakeTarget, listPanes, observeTarget, readHeartbeat } from "./codex-wake.ts";
@@ -26,6 +24,7 @@ import { type Config, DEFAULT_FORCE_MAX_TOKENS } from "./config.ts";
 import { isLoopbackHost, startDashboard } from "./dashboard.ts";
 import { type InboxStore, InboxStore as InboxStoreImpl } from "./discord-inbox.ts";
 import { Recovery, type RecoveryDeps } from "./discord-recovery.ts";
+import { EngineInstance } from "./engine-instance.ts";
 import { isObject, parseStrictJson } from "./harness-json.ts";
 import { resolveModels, validateModels } from "./harness-models.ts";
 import {
@@ -243,7 +242,11 @@ export class Engine {
 	private postingAttentions = new Set<string>(); // 依頼を投稿中（messageId の保存前）の A-番号
 	private pendingAttentionMarks = new Map<string, AttentionMark>(); // 投稿中に閉じた依頼の印
 	private botUserId: string | null = null;
-	private server: net.Server | null = null;
+	private instance?: EngineInstance;
+	private starting?: Promise<void>;
+	private stopping?: Promise<void>;
+	private startupController = new AbortController();
+	private gatewayStarted = false;
 	private boardTimer: ReturnType<typeof setTimeout> | null = null;
 	private boardDebounceMs: number;
 	private fatal: string | null = null;
@@ -308,20 +311,29 @@ export class Engine {
 		return refreshCoverage(this.config, this.ledger.projects(), this.targets(), this.ledger);
 	}
 
-	async start() {
-		mkdirSync(path.dirname(this.config.socketPath), { recursive: true });
+	async start({ publishPid = false }: { publishPid?: boolean } = {}) {
+		if (this.starting || this.stopping) throw new Error("同じ engine オブジェクトは再起動できません");
+		this.starting = this.startInstance(publishPid);
+		try {
+			await this.starting;
+		} catch (error) {
+			await this.stop().catch(() => this.log("engine: 起動失敗後の回収でエラーが発生しました"));
+			throw error;
+		}
+	}
+
+	private async startInstance(publishPid: boolean) {
+		const { signal } = this.startupController;
+		const instance = new EngineInstance(this.config);
+		this.instance = instance;
+		await instance.listen((socket) => this.onConnection(socket), signal);
+		signal.throwIfAborted();
 		mkdirSync(path.join(this.config.home, "concierge"), { recursive: true });
-		if (existsSync(this.config.socketPath)) unlinkSync(this.config.socketPath);
-		this.server = net.createServer((s) => this.onConnection(s));
-		await new Promise<void>((resolve, reject) => {
-			this.server?.once("error", reject);
-			this.server?.listen(this.config.socketPath, () => resolve());
-		});
-		// 同じマシンの他ユーザーから注入されないよう、ソケットは本人だけが読み書きできるようにする
-		chmodSync(this.config.socketPath, 0o600);
 		this.initRecovery();
+		this.gatewayStarted = true;
 		this.gateway.start();
 		await this.startDashboard();
+		signal.throwIfAborted();
 		this.writeStatus();
 		this.log(`engine: 待ち受け開始 ${this.config.socketPath}`);
 		const emoji = this.reactionEmoji();
@@ -331,6 +343,7 @@ export class Engine {
 		this.log(
 			`engine: 自動コンテキスト整理 concierge: ${c.enabled ? `${c.maxTokens / 1000}k / ${c.maxEvents} 件` : "無効"}、worker: ${w.enabled ? `${w.maxTokens / 1000}k` : "無効"}`,
 		);
+		if (publishPid) instance.publishPid();
 	}
 
 	private initRecovery() {
@@ -387,16 +400,29 @@ export class Engine {
 		}
 	}
 
-	async stop() {
+	stop() {
+		this.startupController.abort();
+		this.stopping ??= this.stopInstance();
+		return this.stopping;
+	}
+
+	private async stopInstance() {
+		await this.starting?.catch(() => {});
+		try {
+			await this.stopServices();
+		} finally {
+			await this.instance?.close();
+		}
+	}
+
+	private async stopServices() {
 		this.workController.abort();
 		this.codexMonitor?.stop();
 		for (const name of this.workTargets.keys()) this.supervisor?.cancelPeriodicWake?.(name);
 		for (const finish of this.workLogs.values()) finish({ result: "stopped" });
 		await this.workPoll;
+		await this.inboxReady?.catch(() => {});
 		this.recovery?.stop();
-		this.gateway.stop();
-		await this.dashboard?.close();
-		this.dashboard = null;
 		if (this.boardTimer) clearTimeout(this.boardTimer);
 		for (const p of this.phasePending.values()) clearTimeout(p.timer);
 		this.phasePending.clear();
@@ -404,8 +430,12 @@ export class Engine {
 		// 待機中の強制整理も止める（止めないと engine のソケットを閉じる前に wake が通りうる） // テストの代役 supervisor には無いことがある
 		this.supervisor?.cancelPhaseRefreshes?.();
 		for (const s of this.sessions.values()) s.socket.destroy();
-		await new Promise<void>((r) => (this.server ? this.server.close(() => r()) : r()));
-		if (existsSync(this.config.socketPath)) unlinkSync(this.config.socketPath);
+		try {
+			if (this.gatewayStarted) this.gateway.stop();
+		} finally {
+			await this.dashboard?.close();
+			this.dashboard = null;
+		}
 	}
 
 	// --- 接続 ---------------------------------------------------------------------------
