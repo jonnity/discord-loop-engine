@@ -36,6 +36,7 @@ main を clone して、下の順に進めれば使えます。engine は実行�
 |---|---|---|
 | Node 24 LTS（最新を推奨。22.18 以上で動く） | `fnm install 24 && fnm default 24`（nvm でも可） | `node -v` |
 | tmux・git・jq | `sudo apt install -y tmux git jq` | `tmux -V` |
+| flock（util-linux） | `sudo apt install -y util-linux` | `flock --version` |
 | GitHub CLI | [cli.github.com](https://cli.github.com/) の手順 → `gh auth login` | `gh auth status` |
 | Claude Code | [公式の手順](https://code.claude.com/docs) → `claude` を一度起動してログイン | `claude --version` |
 | Codex CLI | 公式の手順 → `codex` を一度起動してログイン | `codex --version` |
@@ -559,6 +560,7 @@ engine のログに残すだけで、あとから付け直しません。依頼�
 | コマンド | 用途 |
 |---|---|
 | `dle up` / `dle down` | 常駐の開始・停止（窓口と worker のセッションは止めない） |
+| `dle start` | フォアグラウンドで engine を起動 |
 | `dle status` | engine・Discord・セッションの状態とボード |
 | `dle add <owner/repo またはパス> [--native <コマンド> \| --harness] [--tmux-session <名前>] [--name <名前>]` | リポジトリを登録（worker が自動で起動） |
 | `dle projects [--json]` | 登録済みのリポジトリ（モード・接続中か・設定の確認待ちか） |
@@ -569,6 +571,14 @@ engine のログに残すだけで、あとから付け直しません。依頼�
 | `dle doctor` | 必要なものが揃っているか |
 | `dle runner status [--json]` | self-hosted runner（専用ユーザー `dle-runner`）の状態。sudo 不要・読み取りだけ |
 | `dle runner start\|stop\|update [名前...\|--all]` | 実行すべき `sudo` コマンドを表示する（dle 自身は実行しない。終了コード 1） |
+
+`dle start` と `dle up` は、同じ engine のホームまたはソケットを使用中の engine がいると終了コード 1 を返します。
+表示された PID と起動元を確認し、案内に沿って停止・再起動してください。`dle up` は engine が tmux 内で待ち受けを開始したことを確認してから成功を表示します。
+ユーザーの `dle.service` が稼働中の場合は、`systemctl --user restart dle` で再起動し、停止には `systemctl --user stop dle` を使います。
+
+旧版から切り替えるときは、管理元で旧 engine を停止してから新版を起動してください。
+engine のホームとソケットの親ディレクトリには、自分が管理する Linux のローカルファイルシステムを使ってください。
+競合防止には `flock` と `/proc` を使います。`engine.pid.lock` とソケット名に `.dle.lock` を付けたファイルは停止後も残ります。
 
 ### self-hosted runner（`dle runner`）
 
