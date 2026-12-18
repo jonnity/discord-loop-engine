@@ -7,6 +7,7 @@ empty) : > "${!#}"; exit ;;
 wait|ignore)
 	[ "$CONVERT_MODE" = ignore ] && trap '' TERM
 	echo "$$" > "$MEDIA_PID"
-	while :; do :; done ;;
+	# 同じ PID・信号設定のまま、試験の回収期限（20秒）を超えるまで CPU を使わずに待つ。
+	exec sleep 30 ;;
 esac
 printf 'converted' > "${!#}"

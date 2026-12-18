@@ -44,6 +44,22 @@ export type ReceiptFailure =
 	| { stage: "integrity"; reason: "mismatch" }
 	| { stage: "input"; reason: "invalid" }
 	| { stage: "verification"; reason: "unexpected" };
+export interface IntegrityEvidence {
+	expectedBytes: number;
+	actualBytes: number | null;
+	expectedSha256Prefix: string;
+	actualSha256Prefix: string | null;
+}
+type SourceCheck = "before-fetch" | "after-fetch";
+export type IntegrityFailure = { stage: "integrity" } & IntegrityEvidence &
+	(
+		| { reason: "source-changed"; check: SourceCheck; filenameMatches: boolean; observation?: "stat-read-size" }
+		| { reason: "content-length-mismatch"; lengthState: "valid" | "invalid"; actualSha256Prefix: null }
+		| { reason: "body-too-large"; bodyComplete: false; actualSha256Prefix: null }
+		| { reason: "body-fingerprint-mismatch" }
+		| { reason: "saved-fingerprint-mismatch"; observation?: "stat-read-size" }
+	);
+type MediaFailure = ReceiptFailure | IntegrityFailure;
 export type ReceiptInspection =
 	| { receipt: DiscordReceipt; failure?: ReceiptFailure }
 	| { receipt?: undefined; failure: ReceiptFailure };
@@ -61,14 +77,57 @@ const descriptions = [
 	["input", "invalid", "照合入力", "入力の形式またはファイルの読書きが不正"],
 	["verification", "unexpected", "動画照合", "予期しない処理失敗"],
 ] as const;
-export function formatReceiptFailure(failure: ReceiptFailure): string {
+// 外部の discord_error には従来の組合せだけを許可する。
+const integrityDescriptions = {
+	"source-changed": "送信元のファイル名・サイズ・SHA-256のいずれかが送信時と一致しない",
+	"content-length-mismatch": "Content-Lengthが送信サイズと一致しない",
+	"body-too-large": "受信中の本文が送信サイズを超えた",
+	"body-fingerprint-mismatch": "受信した本文のサイズまたはSHA-256が送信元と一致しない",
+	"saved-fingerprint-mismatch": "保存ファイルのサイズまたはSHA-256が送信元と一致しない",
+} satisfies Record<IntegrityFailure["reason"], string>;
+function bytesForDiagnostic(value: number | null): string {
+	return value !== null && Number.isSafeInteger(value) && value >= 0 ? String(value) : "unavailable";
+}
+function prefixForDiagnostic(value: string | null): string {
+	return typeof value === "string" && /^[a-f0-9]{8}$/.test(value) ? value : "unavailable";
+}
+function integrityDetails(failure: IntegrityFailure): string {
+	switch (failure.reason) {
+		case "source-changed": {
+			const { check, filenameMatches } = failure;
+			const position = check === "before-fetch" || check === "after-fetch" ? check : "unavailable";
+			const matches = typeof filenameMatches === "boolean" ? String(filenameMatches) : "unavailable";
+			const observation = failure.observation === "stat-read-size" ? " observation=stat-read-size" : "";
+			return ` check=${position} filenameMatches=${matches}${observation}`;
+		}
+		case "content-length-mismatch":
+			return failure.lengthState === "valid" ? " lengthState=valid" : " lengthState=invalid";
+		case "body-too-large":
+			return " bodyComplete=false";
+		case "saved-fingerprint-mismatch":
+			return failure.observation === "stat-read-size" ? " observation=stat-read-size" : "";
+		case "body-fingerprint-mismatch":
+			return "";
+	}
+}
+export function formatReceiptFailure(failure: MediaFailure): string {
+	if (
+		failure.stage === "integrity" &&
+		failure.reason !== "mismatch" &&
+		Object.hasOwn(integrityDescriptions, failure.reason)
+	) {
+		const { reason, expectedBytes, actualBytes, expectedSha256Prefix } = failure;
+		const actualSha256Prefix =
+			reason === "content-length-mismatch" || reason === "body-too-large" ? null : failure.actualSha256Prefix;
+		return `stage=integrity reason=${reason} 段階=内容照合 理由=${integrityDescriptions[reason]} expectedBytes=${bytesForDiagnostic(expectedBytes)} actualBytes=${bytesForDiagnostic(actualBytes)} expectedSha256Prefix=${prefixForDiagnostic(expectedSha256Prefix)} actualSha256Prefix=${prefixForDiagnostic(actualSha256Prefix)}${integrityDetails(failure)}`;
+	}
 	const row = descriptions.find(([stage, reason]) => stage === failure.stage && reason === failure.reason);
 	if (!row) return formatReceiptFailure({ stage: "verification", reason: "unexpected" });
 	return `stage=${row[0]} reason=${row[1]} 段階=${row[2]} 理由=${row[3]}`;
 }
 export class MediaVerificationError extends Error {
-	readonly failure: ReceiptFailure;
-	constructor(failure: ReceiptFailure) {
+	readonly failure: MediaFailure;
+	constructor(failure: MediaFailure) {
 		super(formatReceiptFailure(failure));
 		this.failure = failure;
 	}
@@ -79,7 +138,7 @@ export function parseReceiptFailure(raw: unknown): ReceiptFailure {
 		throw new MediaVerificationError({ stage: "input", reason: "invalid" });
 	return { stage: value.stage, reason: value.reason } as ReceiptFailure;
 }
-export function receiptFailure(error: unknown): ReceiptFailure {
+export function receiptFailure(error: unknown): MediaFailure {
 	return error instanceof MediaVerificationError ? error.failure : { stage: "verification", reason: "unexpected" };
 }
 async function boundary<T>(failure: ReceiptFailure, operation: () => T | Promise<T>): Promise<T> {
@@ -137,7 +196,7 @@ export function webhookTarget(raw: string) {
 	url.searchParams.set("wait", "true");
 	return { post: url.href, meta: meta.href, thread: url.searchParams.get("thread_id") };
 }
-export async function fingerprint(file: string): Promise<FileFingerprint> {
+function scanFingerprint(file: string) {
 	return boundary({ stage: "input", reason: "invalid" }, async () => {
 		const s = await stat(file);
 		if (!s.isFile() || s.size <= 0 || !Number.isSafeInteger(s.size)) throw Error("非空の通常ファイルが必要です");
@@ -147,9 +206,16 @@ export async function fingerprint(file: string): Promise<FileFingerprint> {
 			bytes += chunk.length;
 			hash.update(chunk);
 		}
-		if (bytes !== s.size) throw new MediaVerificationError({ stage: "integrity", reason: "mismatch" });
-		return { filename: path.basename(file), bytes, sha256: hash.digest("hex") };
+		return {
+			fingerprint: { filename: path.basename(file), bytes, sha256: hash.digest("hex") },
+			statReadSizeMismatch: bytes !== s.size,
+		};
 	});
+}
+export async function fingerprint(file: string): Promise<FileFingerprint> {
+	const result = await scanFingerprint(file);
+	if (result.statReadSizeMismatch) throw new MediaVerificationError({ stage: "integrity", reason: "mismatch" });
+	return result.fingerprint;
 }
 export async function verifyMedia(
 	raw: unknown,
@@ -200,12 +266,23 @@ export async function verifyMedia(
 		!url.pathname.startsWith("/attachments/")
 	)
 		throw new MediaVerificationError({ stage: "attachment-url", reason: "invalid" });
-	const unchanged = async () => {
-		const now = await fingerprint(source);
-		if (now.bytes !== bytes || now.sha256 !== sha256 || now.filename !== filename)
-			throw new MediaVerificationError({ stage: "integrity", reason: "mismatch" });
+	const expected = { expectedBytes: bytes, expectedSha256Prefix: sha256.slice(0, 8) };
+	const unchanged = async (check: SourceCheck) => {
+		const { fingerprint: now, statReadSizeMismatch } = await scanFingerprint(source);
+		const filenameMatches = now.filename === filename;
+		if (statReadSizeMismatch || now.bytes !== bytes || now.sha256 !== sha256 || !filenameMatches)
+			throw new MediaVerificationError({
+				stage: "integrity",
+				reason: "source-changed",
+				...expected,
+				actualBytes: now.bytes,
+				actualSha256Prefix: now.sha256.slice(0, 8),
+				check,
+				filenameMatches,
+				...(statReadSizeMismatch ? { observation: "stat-read-size" } : {}),
+			});
 	};
-	await unchanged();
+	await unchanged("before-fetch");
 	const controller = new AbortController();
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	const deadline = new Promise<never>((_, reject) => {
@@ -223,8 +300,20 @@ export async function verifyMedia(
 		body = response.body ?? undefined;
 		if (!response.ok || !body) throw new MediaVerificationError({ stage: "download", reason: "failed" });
 		const length = response.headers.get("content-length");
-		if (length !== null && (!/^\d+$/.test(length) || Number(length) !== bytes))
-			throw new MediaVerificationError({ stage: "integrity", reason: "mismatch" });
+		if (length !== null) {
+			const parsed = /^\d+$/.test(length) ? Number(length) : NaN;
+			if (parsed !== bytes) {
+				const valid = Number.isSafeInteger(parsed);
+				throw new MediaVerificationError({
+					stage: "integrity",
+					reason: "content-length-mismatch",
+					...expected,
+					actualBytes: valid ? parsed : null,
+					actualSha256Prefix: null,
+					lengthState: valid ? "valid" : "invalid",
+				});
+			}
+		}
 		const output = await boundary({ stage: "input", reason: "invalid" }, () => open(download, "w", 0o600));
 		handle = output;
 		let total = 0;
@@ -238,10 +327,15 @@ export async function verifyMedia(
 				);
 				if (done) break;
 				total += value.byteLength;
-				if (total > bytes) {
-					void reader.cancel().catch(() => {});
-					throw new MediaVerificationError({ stage: "integrity", reason: "mismatch" });
-				}
+				if (total > bytes)
+					throw new MediaVerificationError({
+						stage: "integrity",
+						reason: "body-too-large",
+						...expected,
+						actualBytes: total,
+						actualSha256Prefix: null,
+						bodyComplete: false,
+					});
 				hash.update(value);
 				await boundary({ stage: "input", reason: "invalid" }, () => output.writeFile(value));
 			}
@@ -253,12 +347,26 @@ export async function verifyMedia(
 		}
 		await boundary({ stage: "input", reason: "invalid" }, () => output.close());
 		handle = undefined;
-		if (total !== bytes || hash.digest("hex") !== sha256)
-			throw new MediaVerificationError({ stage: "integrity", reason: "mismatch" });
-		const actual = await fingerprint(download);
-		if (actual.bytes !== bytes || actual.sha256 !== sha256)
-			throw new MediaVerificationError({ stage: "integrity", reason: "mismatch" });
-		await unchanged();
+		const receivedSha256 = hash.digest("hex");
+		if (total !== bytes || receivedSha256 !== sha256)
+			throw new MediaVerificationError({
+				stage: "integrity",
+				reason: "body-fingerprint-mismatch",
+				...expected,
+				actualBytes: total,
+				actualSha256Prefix: receivedSha256.slice(0, 8),
+			});
+		const { fingerprint: saved, statReadSizeMismatch } = await scanFingerprint(download);
+		if (statReadSizeMismatch || saved.bytes !== bytes || saved.sha256 !== sha256)
+			throw new MediaVerificationError({
+				stage: "integrity",
+				reason: "saved-fingerprint-mismatch",
+				...expected,
+				actualBytes: saved.bytes,
+				actualSha256Prefix: saved.sha256.slice(0, 8),
+				...(statReadSizeMismatch ? { observation: "stat-read-size" } : {}),
+			});
+		await unchanged("after-fetch");
 		return { filename, bytes, sha256, verified: true };
 	} catch (error) {
 		throw new MediaVerificationError(receiptFailure(error));

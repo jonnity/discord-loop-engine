@@ -8,8 +8,9 @@ import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { test } from "node:test";
+import { type TestContext, test } from "node:test";
 import type { Config } from "../src/config.ts";
+import { LIMITS, Recovery } from "../src/discord-recovery.ts";
 import { Engine } from "../src/engine.ts";
 import type { RecoveryResponse } from "../src/rest.ts";
 import { DEFAULT_REACTION_EMOJI, type DiscordMessage } from "../src/route.ts";
@@ -20,7 +21,7 @@ const T0 = Date.UTC(2026, 11, 5, 12, 0, 0);
 const ME = "111";
 const CH = "900";
 
-function build(withRecovery: boolean) {
+function build(ctx: TestContext, withRecovery: boolean) {
 	const home = mkdtempSync(path.join(os.tmpdir(), "dle-"));
 	const config = {
 		home,
@@ -55,6 +56,7 @@ function build(withRecovery: boolean) {
 		board: { enabled: false },
 	} as unknown as Config;
 	const history: DiscordMessage[] = [];
+	let historyReads = 0;
 	const reactionUsers: Record<string, { id: string; username: string }[]> = {};
 	const calls: string[] = [];
 	const rest = {
@@ -75,7 +77,10 @@ function build(withRecovery: boolean) {
 			if (route === "/users/@me")
 				return { ...base, status: 200, date: new Date(T0).toUTCString(), body: { id: "999" } };
 			if (/^\/channels\/\d+$/.test(route)) return { ...base, status: 200, body: { id: CH, guild_id: "800" } };
-			if (route.includes("/messages?limit=100")) return { ...base, status: 200, body: [...history].reverse() };
+			if (route.includes("/messages?limit=100")) {
+				historyReads++;
+				return { ...base, status: 200, body: [...history].reverse() };
+			}
 			const r = /^\/channels\/\d+\/messages\/(\d+)\/reactions\//.exec(route);
 			if (r) return { ...base, status: 200, body: reactionUsers[r[1] as string] ?? [] };
 			const m = /^\/channels\/\d+\/messages\/(\d+)$/.exec(route);
@@ -94,7 +99,9 @@ function build(withRecovery: boolean) {
 	const stub = withRecovery ? rest : (({ recoveryGet: _g, ...r }) => r)(rest);
 	let onMessage: (d: unknown) => void = () => {};
 	let onReady: (u: { id: string } | null) => void = () => {};
+	let now = 0;
 	const engine = new Engine({
+		recovery: { mono: () => now },
 		config,
 		rest: stub as never,
 		log: () => {},
@@ -104,18 +111,40 @@ function build(withRecovery: boolean) {
 			return { start() {}, stop() {}, connected: true, user: { id: "999" } };
 		},
 	});
+	const receive = ctx.mock.method(engine, "onDiscordMessage");
+	const ready = ctx.mock.method(Recovery.prototype, "onReady");
 	return {
 		engine,
 		home,
 		history,
 		reactionUsers,
 		calls,
-		discord: (d: DiscordMessage) => onMessage(d),
-		ready: () => onReady({ id: "999" }),
+		discord: (d: DiscordMessage) => {
+			// Gateway のコールバックは void なので、そこから呼ばれた受信処理の完了を待つ。
+			const index = receive.mock.callCount();
+			onMessage(d);
+			const result = receive.mock.calls[index]?.result;
+			assert.ok(result);
+			return result;
+		},
+		ready: async () => {
+			// 初回は受信記録の読込み後に走査が始まる。再接続時は世代間隔を進め、新しい走査まで待つ。
+			now += LIMITS.genGapMs;
+			const index = ready.mock.callCount();
+			onReady({ id: "999" });
+			if (!withRecovery) {
+				assert.equal(ready.mock.callCount(), 0);
+				return;
+			}
+			await ctx.waitFor(() => assert.equal(ready.mock.callCount(), index + 1), { timeout: 5000 });
+			const recovery = ready.mock.calls[index]?.this;
+			assert.ok(recovery instanceof Recovery);
+			await recovery.idle;
+			assert.equal(historyReads, index + 1);
+		},
 	};
 }
 
-const settle = () => new Promise((r) => setTimeout(r, 120));
 const post = (ms: number, n = 0): DiscordMessage => ({
 	id: idAt(ms, n),
 	channel_id: CH,
@@ -136,15 +165,14 @@ const seedState = (home: string, fromMs: number) =>
 		}),
 	);
 
-test("READY で回収した投稿は停止中の投稿として窓口へ届き、Gateway の遅着は渡さず、新しい投稿は通常どおり届く", async () => {
-	const t = build(true);
+test("READY で回収した投稿は停止中の投稿として窓口へ届き、Gateway の遅着は渡さず、新しい投稿は通常どおり届く", async (ctx) => {
+	const t = build(ctx, true);
 	try {
 		seedState(t.home, T0 - 3_600_000);
 		const p = post(T0 - 600_000, 1);
 		t.history.push(p);
 		await t.engine.start();
-		t.ready();
-		await settle();
+		await t.ready();
 		const got = t.engine.ledger.drain("concierge");
 		assert.equal(got.length, 1);
 		const at = new Date(T0 - 600_000).toISOString();
@@ -165,13 +193,11 @@ test("READY で回収した投稿は停止中の投稿として窓口へ届き�
 		// 回収では 👀 も受付の返信も出さない
 		assert.deepEqual(t.calls, []);
 		// Gateway に遅れて同じ投稿が届いても渡さない
-		t.discord(p);
-		await settle();
+		await t.discord(p);
 		assert.equal(t.engine.ledger.drain("concierge").length, 0);
 		// 新しい投稿は通常の受信（回収の属性なし）で、受付の 👀（窓口不在の返信）が付く
 		const live = post(T0 + 60_000, 2);
-		t.discord(live);
-		await settle();
+		await t.discord(live);
 		const next = t.engine.ledger.drain("concierge");
 		assert.equal(next.length, 1);
 		assert.equal(next[0]?.meta.discord_delivery, undefined);
@@ -182,8 +208,8 @@ test("READY で回収した投稿は停止中の投稿として窓口へ届き�
 	}
 });
 
-test("停止中に付いた 🙆‍♂️ は未回答の merge の承認になり、2回目の READY では二重に答えない", async () => {
-	const t = build(true);
+test("停止中に付いた 🙆‍♂️ は未回答の merge の承認になり、2回目の READY では二重に答えない", async (ctx) => {
+	const t = build(ctx, true);
 	try {
 		seedState(t.home, T0 - 3_600_000);
 		t.history.push(post(T0 - 1000, 1));
@@ -208,16 +234,14 @@ test("停止中に付いた 🙆‍♂️ は未回答の merge の承認にな�
 		});
 		t.engine.ledger.setAttentionMessage(attention.id, "5001", ["5001"]);
 		t.reactionUsers["5001"] = [{ id: ME, username: "jon" }];
-		t.ready();
-		await settle();
+		await t.ready();
 		const a = t.engine.ledger.attention().find((x) => x.id === attention.id);
 		assert.equal(a?.status, "resolved");
 		assert.equal(a?.answer, "OK（Discord リアクション: jon）");
 		const toWorker = t.engine.ledger.drain("proj");
 		assert.equal(toWorker.length, 1);
 		assert.equal(toWorker[0]?.meta.attention, attention.id);
-		t.ready();
-		await settle();
+		await t.ready();
 		assert.equal(t.engine.ledger.drain("proj").length, 0);
 	} finally {
 		await t.engine.stop();
@@ -225,14 +249,13 @@ test("停止中に付いた 🙆‍♂️ は未回答の merge の承認にな�
 	}
 });
 
-test("回収用 GET を持たない rest では回収を行わず、受信記録も作らない（従来の経路）", async () => {
-	const t = build(false);
+test("回収用 GET を持たない rest では回収を行わず、受信記録も作らない（従来の経路）", async (ctx) => {
+	const t = build(ctx, false);
 	try {
 		t.history.push(post(T0 - 1000, 1));
 		await t.engine.start();
-		t.ready();
-		t.discord(post(T0 + 1000, 2));
-		await settle();
+		await t.ready();
+		await t.discord(post(T0 + 1000, 2));
 		assert.equal(t.engine.ledger.drain("concierge").length, 1);
 		assert.equal(existsSync(path.join(t.home, "discord-inbox.json")), false);
 	} finally {

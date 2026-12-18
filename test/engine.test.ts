@@ -3125,6 +3125,12 @@ for (let attempt = 1; attempt <= 3; attempt++) {
 			const w = startChannel(home, { DLE_ROLE: "worker", DLE_PROJECT: project });
 			channels.push(w);
 			await until(() => engine.sessions.has(project));
+			// 接続時の rules が worker に届いてから、回答による通知を数える。
+			const initial = await w.event();
+			assert.deepEqual(initial.meta, { kind: "rules" });
+			assert.equal(initial.content, rules.content);
+			const workerEvents = w.events.length;
+			assert.equal(workerEvents, 1);
 			const add = (kind: "interview" | "blocked" | "setup" | "merge", suffix: string) =>
 				engine.ledger.addAttention({
 					taskId: "",
@@ -3148,7 +3154,6 @@ for (let attempt = 1; attempt <= 3; attempt++) {
 			assert.equal(conflict.meta.text_attention, b.id);
 			assert.equal(Object.hasOwn(conflict.meta, "attention"), false);
 			assert.equal(engine.ledger.openAttention().length, 2);
-			const workerEvents = w.events.length;
 			for (const kind of ["interview", "blocked", "setup", "merge"] as const) {
 				const att = add(kind, `回答-${kind}`);
 				const answer = `OK（${att.id} OK）（Discord: jonnity）`;
