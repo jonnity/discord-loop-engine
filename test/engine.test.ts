@@ -78,6 +78,7 @@ function fakeRest() {
 				attachments: (m.files ?? []).map((file) => ({
 					id: "111",
 					filename: path.basename(file),
+					content_type: "video/mp4",
 					size: readFileSync(file).length,
 					url: "https://cdn.discordapp.com/attachments/456/111/demo.mp4?signature=secret",
 				})),
@@ -1153,7 +1154,6 @@ for (const mode of ["success", "send-failure", "read-failure"] as const) {
 						MEDIA_MODE: "webm",
 						MEDIA_LOG: mediaLog,
 						SENT_COPY: path.join(home, "copy"),
-						NODE_OPTIONS: `${process.env.NODE_OPTIONS} --import=${ROOT}/tests/harness/fixtures/media/receipt-fetch.ts`,
 						POST_BODY: path.join(home, "body"),
 						TMPDIR: path.join(home, "tmp"),
 						DISCORD_WEBHOOK_URL: "https://example.test/webhook",
@@ -1906,6 +1906,8 @@ test("M1/M2: engineは最後の添付receiptと先頭IDを区別し、guild欠�
 				assert.ok(result.discord);
 				assert.notEqual(result.discord.message_id, result.message_id);
 				assert.equal(result.discord.attachments.length, 1);
+				// 判定に使う content_type だけを載せ、署名付き URL・サイズは載せない
+				assert.deepEqual(result.discord.attachments, [{ id: "111", filename: "demo.mp4", content_type: "video/mp4" }]);
 				assert.equal(engine.ledger.openAttention()[0]?.messageId, result.message_id);
 				if (mode === "normal")
 					assert.equal(result.discord.url, `https://discord.com/channels/800/900/${result.discord.message_id}`);

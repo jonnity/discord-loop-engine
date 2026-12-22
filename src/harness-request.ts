@@ -16,7 +16,7 @@ import {
 	object,
 	parseReceiptFailure,
 	receiptFailure,
-	verifyMedia,
+	verifyAttachment,
 } from "./notification-receipt.ts";
 
 const bin = path.resolve(import.meta.dirname, "../bin");
@@ -190,14 +190,8 @@ async function main() {
 	let media = "";
 	if (file) {
 		if ("discord_error" in receipt) throw new MediaVerificationError(parseReceiptFailure(receipt.discord_error));
-		let fp: unknown;
-		try {
-			fp = JSON.parse(await readFile(path.join(temp, "fingerprint.json"), "utf8"));
-		} catch {
-			throw new MediaVerificationError({ stage: "input", reason: "invalid" });
-		}
-		const verified = await verifyMedia(receipt.discord, fp, file, path.join(temp, "download.mp4"));
-		media = `\n\n動画: [デモ動画を開く（Discord）](${object(receipt.discord).url})\n${verified.filename} / ${verified.bytes} bytes / SHA-256: ${verified.sha256} / 再取得照合済み`;
+		const verified = verifyAttachment(receipt.discord, path.basename(file));
+		media = `\n\n動画: [デモ動画を開く（Discord）](${object(receipt.discord).url})\n${verified.filename} / 添付確認済み（ファイル名・content-type: video/mp4）`;
 	}
 	if ((await currentHead()) !== head) throw Error("head 変更");
 	const body = `${comment}${media}${attention === "none" ? "\n\nこの通知は A-番号がないため、承認は GitHub の OK/Approve 等で回答してください。" : ""}${note ? `\n\n${note}` : ""}\n\n<!-- harness:gate phase=awaiting-merge issue=${issue} sha=${head} attention=${attention} -->`;

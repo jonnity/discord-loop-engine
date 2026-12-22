@@ -581,7 +581,7 @@ test("S1: 失敗pendingの再依頼は原因解消時だけ、回答先Aを保�
 	for (const doc of [section(skill, "### 5-4", "## Phase 6"), readme7]) {
 		for (const term of [
 			"Discord",
-			"SHA-256",
+			"content-type",
 			"手動削除",
 			"merge-ok",
 			"pending",
@@ -1677,7 +1677,7 @@ test("#75 T9: 未完了依頼の採用手順・拒否理由・1回だけ・失�
 	assert.ok(readme.includes("--adopt-pending"));
 	assert.ok(readme.includes("別 A への付け替えではありません"));
 	// README は時点依存の A-番号や作業ファイルへのリンクを持たない。
-	const adoption = readme.slice(readme.indexOf("動画の再取得照合に失敗して未完了のままの依頼"));
+	const adoption = readme.slice(readme.indexOf("動画の添付の確認に失敗して未完了のままの依頼"));
 	assert.doesNotMatch(adoption.split("\n")[0] ?? "", /A-[0-9]|\.harness\//);
 });
 

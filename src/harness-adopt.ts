@@ -1,4 +1,4 @@
-// 動画の再取得照合に失敗して未完了のままの承認依頼を、本人の OK 済みの同じ A で完了にする。
+// 動画の添付の確認に失敗して未完了のままの承認依頼を、本人の OK 済みの同じ A で完了にする。
 // 完成させるだけで、merge の判定（CI・head・A の再検証など）は harness-merge が従来どおり行う。
 import { rm } from "node:fs/promises";
 import path from "node:path";
@@ -24,7 +24,7 @@ export function splitPending(body: string): { comment: string; note: string } | 
 }
 // 完成本文。動画は照合していないこと、本人の Discord の OK を根拠にしたことを本文で明示する。
 export function completedBody(p: { comment: string; note: string; issue: string; head: string; attention: string }) {
-	return `${p.comment}\n\n動画: この承認依頼の Discord メッセージ（${p.attention}）に添付した（再取得照合は未了のため、添付の存在・内容は未確認）。照合済みではありません。本人の Discord での OK を根拠に完了扱いにしました。${p.note ? `\n\n${p.note}` : ""}\n\n<!-- harness:gate phase=awaiting-merge issue=${p.issue} sha=${p.head} attention=${p.attention} -->`;
+	return `${p.comment}\n\n動画: この承認依頼の Discord メッセージ（${p.attention}）に添付した（添付の確認（ファイル名・content-type）は未了のため、添付の存在は未確認）。照合済みではありません。本人の Discord での OK を根拠に完了扱いにしました。${p.note ? `\n\n${p.note}` : ""}\n\n<!-- harness:gate phase=awaiting-merge issue=${p.issue} sha=${p.head} attention=${p.attention} -->`;
 }
 
 async function main() {

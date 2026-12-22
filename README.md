@@ -243,9 +243,9 @@ demo 設定があり UI・操作を変える場合、要件確認で「どこか
 `ffprobe` で H.264/yuv420p/MP4 を検査し、必要なら `ffmpeg`（libx264/AAC）で変換・再検査します。
 適合動画も私有一時領域に `demo-<issue>-h264.mp4` として固定し、元動画を保持します。
 静的通知先検査→旧 merge-ok 取消し/他 phase 除去/追跡 awaiting 確認→仮コメント pending→必須通知→
-Discord 添付の再取得・bytes/SHA-256 照合→同 ID の完成 PATCH→merge-ok 再取消し/最終ラベル確認の順です。
+投稿応答の添付（ファイル名と content-type が `video/mp4`）の確認→同 ID の完成 PATCH→merge-ok 再取消し/最終ラベル確認の順です。
 PR 完成コメントの「デモ動画を開く（Discord）」から、動画のあるメッセージを開けます。
-長文なら添付は最後の投稿です。PR には最終名・bytes・SHA-256・再取得照合済みを記録し、署名付き CDN URL は残しません。
+長文なら添付は最後の投稿です。PR には最終名・添付確認済みを記録し、署名付き CDN URL は残しません。Discord は投稿された MP4 のメタデータを書き換えてサイズやバイト列を変えることがあるため、サイズ・内容の比較はしません。
 
 未実装/見せる操作がなく動かない動画なら、本文の見出しより前の最初の行と --summary の先頭へ具体的な理由を書きます。
 動く場合は雛形の条件行を削除します。固定文字列「【動きのない動画の場合だけ」が残る依頼は終了2です。
@@ -293,7 +293,7 @@ A 付き・小文字・全角で始まる回答は、OK 語の後ろが空・`�
 解釈: 比較は保存された時刻を絶対時刻に変換し、engine の時計の遅れに5分の余裕を持たせ、`resolvedAt >= GitHub OK の時刻 − 5分` なら止めます。GitHub OK と同時刻、5分前の境界も止める側です。余裕は `src/harness-approval.ts` の定数 GITHUB_APPROVAL_CLOCK_SKEW_MS で定義します。時計自体を同期するものではなく、5分を超えるずれや読取り後の更新による限界は残ります。
 現在の完成依頼を確認して PR に GitHub で『OK』とコメントするか、窓口に『#n の承認依頼を出し直して』と頼んでください。
 後者は worker が正式な新 A を発行し新回答を待ちます。resolved の古い A への再入力や、別の A・別の head への旧 OK の付け替えはしません。
-動画の再取得照合に失敗して未完了のままの依頼で、その A に本人の Discord の OK が既にあるときだけ、再依頼せず `harness-phase <issue> awaiting-merge --pr <PR> --adopt-pending <A>` で完了できます（同じ A・同じ依頼コメント・同じ head のまま完成させるだけで、別 A への付け替えではありません）。完成本文には「動画の再取得照合は未了」と明記され、CI・mergeable・requiredChecks・beforeMerge と head・A の再検証は `harness-merge` が従来どおり行います。採用は明示のコマンドだけで行い、`harness-inbox` の `adoptable-pending` は採用できることの報告です。
+動画の添付の確認に失敗して未完了のままの依頼で、その A に本人の Discord の OK が既にあるときだけ、再依頼せず `harness-phase <issue> awaiting-merge --pr <PR> --adopt-pending <A>` で完了できます（同じ A・同じ依頼コメント・同じ head のまま完成させるだけで、別 A への付け替えではありません）。完成本文には「添付の確認は未了」と明記され、CI・mergeable・requiredChecks・beforeMerge と head・A の再検証は `harness-merge` が従来どおり行います。採用は明示のコマンドだけで行い、`harness-inbox` の `adoptable-pending` は採用できることの報告です。
 通知の正本は認証 login 自身の Issue コメントの claimed/posted/failed-or-unknown です。他者の同じキーでは抑制せず、結果不明でも自動再送しません。
 Phase 5-4 はフォアグラウンドで、終了前に届いた OK は終了後に処理します。終了0・完成marker・復旧ファイル消失後なら info 0回で回収します。
 pending の異常や非0終了、完成 marker と復旧ファイルが残って終了値不明の状態は失敗仕分けへ送り、自動解消できなければ blocked にします。
@@ -314,7 +314,7 @@ pending の異常や非0終了、完成 marker と復旧ファイルが残って
 |---|---|
 | 2/6 | 引数・雛形/設定、動画の道具・入力・容量を直す。準備失敗は副作用前停止 |
 | 4 | 通知失敗/結果不明。静的未設定なら副作用なし、投稿後なら最新 pending と追跡 awaiting が残る |
-| 7 | A/リンク/再取得照合/head/完成 PATCH 失敗。依頼未完了。別 head・別 A へは旧 receipt/A を流用しない（本人 OK 済みの動画あり pending は `--adopt-pending` で完了できる） |
+| 7 | A/リンク/添付確認/head/完成 PATCH 失敗。依頼未完了。別 head・別 A へは旧 receipt/A を流用しない（本人 OK 済みの動画あり pending は `--adopt-pending` で完了できる） |
 | 5 | ラベル編集/確認失敗。merge-ok 除去・awaiting 復元・同コメントの pending 化と再読取りを試す |
 | 中断 | 所有 PID/PGID・送信結果・一時物を調べ、子を止めてから所有領域だけ回収。共有 engine は停止しない |
 
@@ -327,7 +327,7 @@ tick ごとに無条件でコメント・通知・A を増やしません。長�
 SIGKILL/親の無信号終了では trap の回収保証はありません。
 
 更新時は engine・plugin・CLI・worker を揃えて再起動します。protocol は4です（停止中の投稿の回収で、窓口へ渡す属性と窓口の扱いを足したため。3の接続元は hello で拒否される。それ以前は notify の引数と結果、worker 用の `refresh_checkpoint` を足したため。2の接続元は hello で拒否される）。既存の先頭 message_id/A 出力は互換です。
-旧 engine の不完全 receipt を成功扱いしません。認証 login を変えた場合は新 login で再依頼します。
+旧 engine の不完全 receipt を成功扱いしません（添付の content_type を返さない旧 engine では動画の添付の確認が失敗するので、揃えて再起動してください）。認証 login を変えた場合は新 login で再依頼します。
 
 | 受け入れ条件 | 自動確認 | 人の確認 |
 |---|---|---|
@@ -340,12 +340,12 @@ SIGKILL/親の無信号終了では trap の回収保証はありません。
 実サービスへ触れない fixture 試験で代用できない確認:
 
 - H1: PC/スマートフォンで PR→動画付き最後のメッセージ、Copy Message Link の3ID一致、閲覧権限。
-- H2: engine/webhook を別々に毎回新しい入力で3回連続、hash/bytes/実 MP4 と両端末の再生を確認。失敗で連続数を0へ。
+- H2: engine/webhook を別々に毎回新しい入力で3回連続、応答の `content_type` とファイル名、実 MP4 と両端末の再生を確認。失敗で連続数を0へ。
 - H3: 合意した開始状態/操作順/終了状態/含めないものと映像、冒頭理由の正確さ。
   サマリの動画パス・録画時 full SHA を PR 現 head/完成markerと照合し「動画を撮ったhead＝現head」を確認。
-  違う/不明なら撮り直す。5-2・5-3後・依頼直前・完成後に確認。bytes/hash は撮影headの証明ではありません。
+  違う/不明なら撮り直す。5-2・5-3後・依頼直前・完成後に確認。添付の確認（名前と型）は撮影headの証明ではありません。
 - H4: 4/7/5/中断時の残存 A/結果不明/コメント/ラベル/所有子と一時回収、保管・手動削除判断。tmux は記録済 window-id のみ。
-- H5: GitHub 認証/読取り/コメント権限、Bot 閲覧/送信/添付、webhook token GET/POST、CDN HTTPS、配布版/再起動。
+- H5: GitHub 認証/読取り/コメント権限、Bot 閲覧/送信/添付、webhook token GET/POST、配布版/再起動。
   秘密や応答全文は表示せず、疎通不良なら依存作業を止めます。
 
 CI と同じ品質確認（Q1〜Q5）:

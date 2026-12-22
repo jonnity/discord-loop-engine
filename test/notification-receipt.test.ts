@@ -1,10 +1,12 @@
 import "./isolate.ts";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import os from "node:os";
-import path from "node:path";
 import { test } from "node:test";
-import { fingerprint, normalizeReceipt, verifyMedia, webhookTarget } from "../src/notification-receipt.ts";
+import {
+	MediaVerificationError,
+	normalizeReceipt,
+	verifyAttachment,
+	webhookTarget,
+} from "../src/notification-receipt.ts";
 
 test("receipt: 3ID は文字列のまま、thread/query を維持する", () => {
 	const target = webhookTarget("https://discord.com/api/webhooks/123/token?thread_id=456&wait=false");
@@ -18,133 +20,64 @@ test("receipt: 3ID は文字列のまま、thread/query を維持する", () => 
 	assert.equal(normalizeReceipt({ id: "789", channel_id: "999", attachments: [] }, "123", "456"), undefined);
 });
 
-test("receipt: 実ファイルへ再取得し全bytes/hash一致、改変・不正応答を拒否する", async () => {
-	const dir = mkdtempSync(path.join(os.tmpdir(), "dle-receipt-"));
-	const source = path.join(dir, "demo-3-h264.mp4"),
-		output = path.join(dir, "download.mp4");
-	const bytes = Buffer.from("fixture mp4 bytes");
-	writeFileSync(source, bytes);
-	const fp = await fingerprint(source);
-	const receipt = normalizeReceipt(
-		{
-			id: "789",
-			channel_id: "456",
-			attachments: [
-				{
-					id: "111",
-					filename: fp.filename,
-					size: fp.bytes,
-					url: "https://cdn.discordapp.com/attachments/456/111/demo.mp4?secret=signed",
-				},
-			],
-		},
-		"123",
-		"456",
-	);
-	assert.ok(receipt);
-	try {
-		for (const length of [null, String(bytes.length)]) {
-			const verified = await verifyMedia(receipt, fp, source, output, async (_url, init) => {
-				assert.equal(init?.redirect, "error");
-				assert.equal(init?.headers, undefined);
-				return new Response(bytes, { headers: length ? { "Content-Length": length } : {} });
-			});
-			assert.equal(verified.verified, true);
-			assert.deepEqual(readFileSync(output), bytes);
-		}
-		for (const body of [
-			Buffer.alloc(0),
-			Buffer.from("fixture mp4 byteX"),
-			Buffer.concat([bytes, bytes]),
-			bytes.subarray(1),
-		]) {
-			await assert.rejects(verifyMedia(receipt, fp, source, output, async () => new Response(body)));
-		}
-		for (const status of [403, 404, 302])
-			await assert.rejects(verifyMedia(receipt, fp, source, output, async () => new Response("", { status })));
-		for (const url of [
-			"http://cdn.discordapp.com/attachments/a",
-			"https://evil.test/attachments/a",
-			"https://user@cdn.discordapp.com/attachments/a",
-			"https://cdn.discordapp.com/other/a",
-		]) {
-			await assert.rejects(
-				verifyMedia({ ...receipt, attachments: [{ ...receipt.attachments[0], url }] }, fp, source, output, async () => {
-					throw Error("unexpected fetch");
-				}),
-			);
-		}
-		for (const attachments of [[], [receipt.attachments[0], receipt.attachments[0]]])
-			await assert.rejects(verifyMedia({ ...receipt, attachments }, fp, source, output));
-		await assert.rejects(verifyMedia({ ...receipt, url: "https://discord.com/channels/1/2/3" }, fp, source, output));
-		await assert.rejects(verifyMedia(receipt, fp, source, output));
-		writeFileSync(source, "changed");
-		await assert.rejects(verifyMedia(receipt, fp, source, output, async () => new Response(bytes)));
-	} finally {
-		rmSync(dir, { recursive: true, force: true });
-	}
+const post = (attachments: object[]) => normalizeReceipt({ id: "789", channel_id: "456", attachments }, "123", "456");
+const file = { id: "111", filename: "demo-3-h264.mp4", content_type: "video/mp4" };
+
+test("receipt: ファイル名と content-type が合えば、サイズ・URL が送信時と違っても通る", () => {
+	const rewritten = post([{ ...file, size: 999999, url: "https://cdn.discordapp.com/attachments/1/2/x?signature=s" }]);
+	assert.deepEqual(verifyAttachment(rewritten, "demo-3-h264.mp4"), {
+		filename: "demo-3-h264.mp4",
+		contentType: "video/mp4",
+		verified: true,
+	});
+	// 取り込むのは判定に使う項目だけ。署名付き URL・サイズは残さない
+	assert.deepEqual(rewritten?.attachments, [file]);
+	for (const content_type of ["video/mp4; codecs=avc1", "VIDEO/MP4"])
+		assert.equal(verifyAttachment(post([{ ...file, content_type }]), "demo-3-h264.mp4").verified, true);
+	// 同名の添付が複数あっても、条件を満たすものが1件あれば通る
+	const many = post([
+		{ ...file, filename: "other.mp4" },
+		{ ...file, id: "112", content_type: "application/octet-stream" },
+		{ ...file, id: "113" },
+	]);
+	assert.equal(verifyAttachment(many, "demo-3-h264.mp4").verified, true);
 });
 
-test("M3: Content-Lengthの嘘・stream切断・全体timeout・送信元の途中変更を拒否する", async () => {
-	const dir = mkdtempSync(path.join(os.tmpdir(), "dle-stream-"));
-	const source = path.join(dir, "demo.mp4"),
-		output = path.join(dir, "download.mp4");
-	writeFileSync(source, "movie");
-	const fp = await fingerprint(source);
-	const receipt = normalizeReceipt(
-		{
-			id: "3",
-			channel_id: "2",
-			attachments: [
-				{ id: "4", filename: "demo.mp4", size: 5, url: "https://cdn.discordapp.com/attachments/2/4/demo.mp4" },
-			],
-		},
-		"1",
-		"2",
-	);
-	try {
-		for (const length of ["4", "6", "bad"])
-			await assert.rejects(
-				verifyMedia(
-					receipt,
-					fp,
-					source,
-					output,
-					async () => new Response("movie", { headers: { "content-length": length } }),
-				),
-			);
-		await assert.rejects(
-			verifyMedia(
-				receipt,
-				fp,
-				source,
-				output,
-				async () =>
-					new Response(
-						new ReadableStream({
-							start(c) {
-								c.enqueue(new Uint8Array([1]));
-								c.error(Error("disconnected"));
-							},
-						}),
-					),
-			),
-		);
-		await assert.rejects(
-			verifyMedia(receipt, fp, source, output, async () => new Promise<Response>(() => {}), 20),
-			/timeout/,
-		);
-		await assert.rejects(
-			verifyMedia(receipt, fp, source, output, async () => new Response(new ReadableStream()), 20),
-			/timeout/,
-		);
-		await assert.rejects(
-			verifyMedia(receipt, fp, source, output, async () => {
-				writeFileSync(source, "other");
-				return new Response("movie");
-			}),
-		);
-	} finally {
-		rmSync(dir, { recursive: true, force: true });
-	}
+test("receipt: 添付なし・名前違い・型違い・型欠落は、期待値と実測値つきで失敗する", () => {
+	const fail = (receipt: unknown) => {
+		try {
+			verifyAttachment(receipt, "demo-3-h264.mp4");
+		} catch (error) {
+			assert.ok(error instanceof MediaVerificationError);
+			return error.failure;
+		}
+		throw Error("失敗するはず");
+	};
+	const base = { expectedFilename: "demo-3-h264.mp4", expectedContentType: "video/mp4", stage: "attachment" };
+	assert.deepEqual(fail(post([])), {
+		...base,
+		reason: "missing",
+		actualFilename: null,
+		actualContentType: null,
+		attachmentCount: 0,
+	});
+	assert.deepEqual(fail(post([{ ...file, filename: "renamed.mp4" }])), {
+		...base,
+		reason: "filename-mismatch",
+		actualFilename: "renamed.mp4",
+		actualContentType: "video/mp4",
+		attachmentCount: 1,
+	});
+	for (const [content_type, actual] of [
+		["application/octet-stream", "application/octet-stream"],
+		["video/quicktime", "video/quicktime"],
+		[undefined, null],
+	] as const)
+		assert.deepEqual(fail(post([{ ...file, content_type }])), {
+			...base,
+			reason: "content-type-mismatch",
+			actualFilename: "demo-3-h264.mp4",
+			actualContentType: actual,
+			attachmentCount: 1,
+		});
 });

@@ -41,7 +41,6 @@ done
 (
 	export PATH="$ROOT/tests/harness/fixtures/media:$ROOT/tests/harness/fixtures:$PATH"
 	export CLAUDE_PROJECT_DIR="$Q" HARNESS_CONFIG="$Q/.claude/harness.json" PHASE_STUB=1 INJECT_MERGE_OK=1
-	export NODE_OPTIONS="$NODE_OPTIONS --import=$ROOT/tests/harness/fixtures/media/receipt-fetch.ts"
 	cd "$Q" || exit 1
 	export MEDIA_LOG="$Q/media.log" CURL_ARGS="$Q/curl.args" SENT_FILE="$Q/sent" SENT_COPY="$Q/copy" POST_BODY="$Q/body" MEDIA_PID="$Q/pid" TMPDIR="$Q/tmp"
 	export DISCORD_WEBHOOK_URL="https://discord.com/api/webhooks/123/token?thread_id=456&wait=false"
@@ -91,7 +90,7 @@ done
 		rc=$?
 		description="$(sed -n 's/^payload_json=//p' "$CURL_ARGS" | jq -r '.embeds[0].description')"
 		summary_chars="$(sed -n 's/^payload_json=//p' "$CURL_ARGS" | jq '.embeds[0].description | split("\n\n動画:")[0] | length')"
-		check "video: $summary の長い日本語要約も位置と名前を保持" '[ "$rc" = 0 ] && [[ "$description" = *最後の投稿* && "$description" = *demo-3-h264.mp4* && "$description" != *�* ]] && { [ "$summary" != default ] || [ "$summary_chars" = 300 ]; } && grep -q "sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa attention=none" "$POST_BODY" && grep -q "https://discord.com/channels/900/456/789" "$POST_BODY" && grep -q "SHA-256:" "$POST_BODY"'
+		check "video: $summary の長い日本語要約も位置と名前を保持" '[ "$rc" = 0 ] && [[ "$description" = *最後の投稿* && "$description" = *demo-3-h264.mp4* && "$description" != *�* ]] && { [ "$summary" != default ] || [ "$summary_chars" = 300 ]; } && grep -q "sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa attention=none" "$POST_BODY" && grep -q "https://discord.com/channels/900/456/789" "$POST_BODY" && grep -q "添付確認済み" "$POST_BODY"'
 	done
 	jq -nr '"あ" * 50000' > "$Q/long-comment.md"
 	expected_summary="$(printf 'あ%.0s' {1..300})"

@@ -17,7 +17,7 @@ if [[ "${!#}" = *wait=true* ]]; then
  fi
  [ "${CURL_FAIL:-0}" != 1 ] || exit 22
  attachments='[]'
- if [ -n "$file" ]; then attachments="$(jq -nc --arg name "$(basename "$file")" --argjson size "$(wc -c <"$file")" '[{id:"111",filename:$name,size:$size,url:"https://cdn.discordapp.com/attachments/456/111/demo.mp4?signature=secret"}]')"; fi
+ if [ -n "$file" ]; then attachments="$(jq -nc --arg name "$(basename "$file")" --argjson size "$(wc -c <"$file")" '[{id:"111",filename:$name,content_type:"video/mp4",size:$size,url:"https://cdn.discordapp.com/attachments/456/111/demo.mp4?signature=secret"}]')"; fi
  jq -nc --argjson attachments "$attachments" '{id:"789",channel_id:"456",attachments:$attachments}' > "$output"
  if [ "${INJECT_MERGE_OK:-0}" = 1 ] && [ -f "$(dirname "$MEDIA_LOG")/gh-state.json" ]; then
   state="$(dirname "$MEDIA_LOG")/gh-state.json"
@@ -29,6 +29,9 @@ if [[ "${!#}" = *wait=true* ]]; then
  invalid-json) echo broken > "$output"; printf 200 ;;
  204) : > "$output"; printf 204 ;;
  wrong-channel) jq '.channel_id="999"' "$output" > "$output.tmp"; mv "$output.tmp" "$output"; printf 200 ;;
+ wrong-content-type) jq '.attachments[0].content_type="application/octet-stream"' "$output" > "$output.tmp"; mv "$output.tmp" "$output"; printf 200 ;;
+ wrong-filename) jq '.attachments[0].filename="renamed.mp4"' "$output" > "$output.tmp"; mv "$output.tmp" "$output"; printf 200 ;;
+ rewritten) jq '.attachments[0].size += 1234' "$output" > "$output.tmp"; mv "$output.tmp" "$output"; printf 200 ;;
  no-attachments) jq '.attachments=[]' "$output" > "$output.tmp"; mv "$output.tmp" "$output"; printf 200 ;;
  *) printf 200 ;;
  esac
