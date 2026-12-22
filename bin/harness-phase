@@ -20,7 +20,7 @@
 #   done           : harness:* ラベルを全部外す（「マージ完了」の通知は、done の報告を受けた engine が出す）
 #   その他         : ラベルの付け替えのみ。--notify を付けると「着手/お知らせ」を通知
 #
-# --adopt-pending: 動画の再取得照合に失敗して未完了のままの承認依頼を、本人が Discord で OK 済みの同じ A で完了にする
+# --adopt-pending: 動画の添付の確認に失敗して未完了のままの承認依頼を、本人が Discord で OK 済みの同じ A で完了にする
 #   （本文・--file などとは併用しない。照合は未了と本文に明記される。merge の判定は harness-merge が従来どおり行う）。
 #
 # --summary は Discord embed に出す短い要約（省略時はコメント冒頭 300 文字）。
@@ -276,7 +276,6 @@ if [ "$PHASE" = awaiting-merge ] && [ -n "$FILE" ]; then
 	size="$(wc -c < "$FILE")" || video_error "最終動画を読み取れません。録画を確認してください"
 	jq -en --arg size "$size" --arg max "$max_mb" '($size | tonumber) <= (($max | tonumber) * 1048576)' >/dev/null \
 		|| video_error "最終動画が添付上限を超えています。短い録画を用意してください"
-	node "$SCRIPT_DIR/../src/notification-receipt.ts" fingerprint "$FILE" >"$media_tmp/fingerprint.json" || video_error "fingerprint 失敗"
 	location="動画: この通知の Discord メッセージに添付（ファイル名 demo-$ISSUE-h264.mp4）。長文で分かれる場合は最後の投稿にあります。"
 	SUMMARY="$(jq -nr --arg text "$SUMMARY" --arg location "$location" --argjson max "$SUMMARY_MAX" '$text[0:($max - ($location | length) - 2)] + "\n\n" + $location')"
 fi

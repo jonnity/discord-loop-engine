@@ -437,7 +437,7 @@ export type AdoptionVerdict =
 			comment: { id: number; url: string; body: string; createdAt: string; sha: string };
 	  }
 	| { state: "none"; reason: AdoptionRefusal };
-// 動画の再取得照合に失敗して未完了のままの承認依頼を、本人の OK 済みの同じ A で完了にしてよいか。
+// 動画の添付の確認に失敗して未完了のままの承認依頼を、本人の OK 済みの同じ A で完了にしてよいか。
 // attention を省くと、仮コメントの URL に結び付く最新の merge A を台帳から探す（inbox 用）。
 export function evaluateAdoption(p: {
 	issue: string;

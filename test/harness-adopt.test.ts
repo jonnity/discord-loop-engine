@@ -180,7 +180,7 @@ const withTree = async (fn: (s: S) => Promise<void>) => {
 		rmSync(s.dir, { recursive: true, force: true });
 	}
 };
-// 動画の再取得照合が落ちた（exit 7）後と同じ、動画あり pending・復旧ファイル・本人 OK 済みの A を作る。
+// 動画の添付の確認が落ちた（exit 7）後と同じ、動画あり pending・復旧ファイル・本人 OK 済みの A を作る。
 async function failedRequest(s: S, ledgerExtra: Record<string, unknown> = {}) {
 	const file = path.join(s.dir, "tiny.mp4");
 	writeFileSync(file, readFileSync(path.join(root, "tests/harness/fixtures/media/tiny.mp4")));
@@ -193,7 +193,7 @@ async function failedRequest(s: S, ledgerExtra: Record<string, unknown> = {}) {
 	s.ledger([{ ...item(), url: comments[0].html_url, ...ledgerExtra }]);
 }
 const expectedBody = (attention = "A-12") =>
-	`理由: 操作のない変更です\n\n動画: この承認依頼の Discord メッセージ（${attention}）に添付した（再取得照合は未了のため、添付の存在・内容は未確認）。照合済みではありません。本人の Discord での OK を根拠に完了扱いにしました。\n\n<!-- harness:gate phase=awaiting-merge issue=3 sha=${head} attention=${attention} -->`;
+	`理由: 操作のない変更です\n\n動画: この承認依頼の Discord メッセージ（${attention}）に添付した（添付の確認（ファイル名・content-type）は未了のため、添付の存在は未確認）。照合済みではありません。本人の Discord での OK を根拠に完了扱いにしました。\n\n<!-- harness:gate phase=awaiting-merge issue=3 sha=${head} attention=${attention} -->`;
 const mergeCommits = (s: S) => readFileSync(path.join(s.dir, "log"), "utf8");
 
 test("#75 T2/T3: 採用で同じコメントが完成し、Discord の OK だけで harness-merge が通る", () =>

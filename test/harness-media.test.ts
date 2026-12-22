@@ -38,7 +38,6 @@ function setup() {
 		DLE_HOME: dir,
 		DLE_SOCKET: path.join(dir, "no.sock"),
 		DISCORD_WEBHOOK_URL: "https://discord.com/api/webhooks/123/token?thread_id=456&wait=false",
-		NODE_OPTIONS: `${process.env.NODE_OPTIONS} --import=${path.join(media, "receipt-fetch.ts")}`,
 		PHASE_STUB: "1",
 		PHASE_GH_FIXTURE: path.join(fixtures, "phase-gh.ts"),
 		MEDIA_MODE: "webm",

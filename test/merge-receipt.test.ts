@@ -162,7 +162,7 @@ for (const [target, signal, code] of [
 				if (signal !== "SIGKILL") assert.deepEqual(readdirSync(temp), []);
 				assert.deepEqual(readFileSync(input), bytes);
 				assert.equal(readFileSync(path.join(home, "phase.stdout"), "utf8"), "");
-				assert.doesNotMatch(readFileSync(path.join(home, "phase.stderr"), "utf8"), /stage=integrity/);
+				assert.doesNotMatch(readFileSync(path.join(home, "phase.stderr"), "utf8"), /stage=/);
 				assert.doesNotMatch(readFileSync(log, "utf8"), /comment|notify|label|merge/);
 				assert.equal(existsSync(path.join(home, "gh-state.json")), false);
 			} finally {
@@ -178,7 +178,10 @@ for (const [target, signal, code] of [
 }
 for (const mode of [
 	"normal",
-	"body-mismatch",
+	"rewritten",
+	"content-type",
+	"filename",
+	"no-attachment",
 	"retry",
 	"recover",
 	"429",
@@ -198,6 +201,8 @@ for (const mode of [
 		mkdirSync(path.join(home, "tmp"));
 		const input = path.join(home, "input.mp4");
 		const expectedVideo = readFileSync(video);
+		// recover は最初の投稿だけ content-type が合わない。
+		let recovered = false;
 		const expectedSha = digest(expectedVideo);
 		writeFileSync(input, expectedVideo);
 		assert.equal(digest(readFileSync(input)), expectedSha);
@@ -281,14 +286,20 @@ for (const mode of [
 						assert.deepEqual(bytes, expectedVideo);
 						file = path.join(home, "sent.mp4");
 						writeFileSync(file, bytes);
+						// Discord は MP4 のメタデータを書き換えるので、rewritten は同名・同型でサイズだけ変える。
 						attachment = [
 							{
 								id: "111",
-								filename: blob.name,
-								size: bytes.length,
+								filename: mode === "filename" ? "renamed.mp4" : blob.name,
+								content_type:
+									mode === "content-type" || (mode === "recover" && !recovered)
+										? "application/octet-stream"
+										: "video/mp4",
+								size: mode === "rewritten" ? bytes.length + 1234 : bytes.length,
 								url: "https://cdn.discordapp.com/attachments/456/111/demo.mp4?signature=secret",
 							},
 						];
+						if (mode === "no-attachment") attachment = [];
 					} else content = object(JSON.parse(String(form))).content as string;
 					const id = String(++sent);
 					if (content.startsWith("🟢 ")) posts.push({ id, content, file });
@@ -350,14 +361,11 @@ for (const mode of [
 			SENT_COPY: path.join(home, "sent.mp4"),
 			TMPDIR: path.join(home, "tmp"),
 			DISCORD_WEBHOOK_URL: "",
-			RECEIPT_BODY_MISMATCH: mode === "body-mismatch" ? "1" : "",
-			RECEIPT_CAPTURE: mode === "normal" || mode === "body-mismatch" ? path.join(home, "received.mp4") : "",
-			NODE_OPTIONS: `${process.env.NODE_OPTIONS} --import=${root}/tests/harness/fixtures/media/receipt-fetch.ts`,
 		};
 		const call = (bin: string, args: string[] = [], extra: NodeJS.ProcessEnv = {}) =>
 			new Promise<{ code: number; stdout: string; stderr: string }>((resolve) => {
 				const command = path.join(root, "bin", bin);
-				const pipe = mode === "body-mismatch" && bin === "harness-phase";
+				const pipe = mode === "content-type" && bin === "harness-phase";
 				execFile(
 					pipe ? "bash" : command,
 					pipe ? ["-o", "pipefail", "-c", '"$@" 2>phase.stderr | tee phase.stdout', "bash", command, ...args] : args,
@@ -427,15 +435,16 @@ for (const mode of [
 						"--file",
 						input,
 					],
-					{ RECEIPT_FAIL: "1" },
+					{},
 				);
 				assert.equal(failed.code, 7, failed.stderr);
-				assert.match(failed.stderr, /stage=download reason=failed/);
+				assert.match(failed.stderr, /stage=attachment reason=content-type-mismatch/);
 				assert.match(state().comments.at(-1).body, /harness:pending/);
 				const old = engine.ledger.openAttention()[0];
 				assert.ok(old?.messageId);
 				oldAttention = old.id;
 				await answer(old);
+				recovered = true;
 				posts.length = 0;
 				gets = 0;
 				sleeps = 0;
@@ -461,13 +470,12 @@ for (const mode of [
 			assert.ok(posts.length > 1);
 			assert.ok(posts.at(-1)?.file);
 			assert.ok(posts.slice(0, -1).every((p) => !p.file));
-			const success = mode === "normal" || mode === "retry" || mode === "recover";
+			const success = mode === "normal" || mode === "rewritten" || mode === "retry" || mode === "recover";
 			assert.equal(result.code, success ? 0 : 7, result.stderr);
 			const recovery = path.join(home, ".harness/merge-recovery-3.json");
 			const workRecovery = path.join(home, "worktrees/issue-3/.harness/merge-recovery-3.json");
 			assert.ok(pendingId);
 			assert.equal(state().comments.at(-1).id, pendingId);
-			if (mode === "normal") assert.deepEqual(readFileSync(env.RECEIPT_CAPTURE), expectedVideo);
 			if (!success) {
 				const expected = {
 					"429": "guild reason=fetch-failed",
@@ -477,7 +485,9 @@ for (const mode of [
 					old: "message reason=missing",
 					invalid: "input reason=invalid",
 					recovery: "guild reason=fetch-failed",
-					"body-mismatch": "integrity reason=body-fingerprint-mismatch",
+					"content-type": "attachment reason=content-type-mismatch",
+					filename: "attachment reason=filename-mismatch",
+					"no-attachment": "attachment reason=missing",
 				}[mode];
 				assert.ok(result.stderr.includes(`stage=${expected}`), result.stderr);
 				assert.equal(result.stderr.split("\n").filter((s) => s.includes("stage=")).length, 1);
@@ -487,16 +497,13 @@ for (const mode of [
 				assert.ok(existsSync(recovery));
 				assert.ok(existsSync(workRecovery));
 				assert.match(state().comments.at(-1).body, /harness:pending/);
-				assert.doesNotMatch(state().comments.at(-1).body, /harness:gate|再取得照合済み/);
-				if (mode === "body-mismatch") {
-					const altered = Buffer.from(expectedVideo);
-					altered.writeUInt8(altered.readUInt8(altered.length - 1) ^ 1, altered.length - 1);
-					assert.deepEqual(readFileSync(env.RECEIPT_CAPTURE), altered);
+				assert.doesNotMatch(state().comments.at(-1).body, /harness:gate/);
+				if (mode === "content-type") {
 					assert.equal(result.stdout, "");
 					assert.equal(readFileSync(path.join(home, "phase.stdout"), "utf8"), "");
 					assert.ok(
 						result.stderr.includes(
-							`expectedBytes=${expectedVideo.length} actualBytes=${altered.length} expectedSha256Prefix=${expectedSha.slice(0, 8)} actualSha256Prefix=${digest(altered).slice(0, 8)}`,
+							"expectedFilename=demo-3-h264.mp4 actualFilename=demo-3-h264.mp4 expectedContentType=video/mp4 actualContentType=application/octet-stream attachmentCount=1",
 						),
 						result.stderr,
 					);
@@ -508,8 +515,8 @@ for (const mode of [
 				const body = state().comments.at(-1).body;
 				assert.match(body, new RegExp(`sha=${head} attention=${att.id}`));
 				assert.match(body, new RegExp(`/123/456/${posts.at(-1)?.id}`));
-				assert.match(body, /再取得照合済み/);
-				assert.ok(body.includes(` / ${expectedVideo.length} bytes / SHA-256: ${expectedSha} / 再取得照合済み`));
+				assert.ok(body.includes("demo-3-h264.mp4 / 添付確認済み（ファイル名・content-type: video/mp4）"), body);
+				assert.doesNotMatch(body, /SHA-256|bytes|signature=|cdn\.discordapp\.com/);
 				assert.doesNotMatch(body, /harness:pending/);
 			}
 			assert.deepEqual(state().labels, ["harness:awaiting-merge"]);

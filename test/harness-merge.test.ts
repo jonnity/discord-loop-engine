@@ -222,7 +222,7 @@ test("#75: 動画なしの仮POST失敗は動画照合の診断を出さない",
 		const result = await s.call("harness-phase", args, { GH_FAILURE: "post" });
 		assert.equal(result.code, 1, result.stderr);
 		assert.match(result.stderr, /harness-phase: 仮POST 失敗（exit 1）/);
-		assert.doesNotMatch(result.stderr, /stage=|reason=|動画照合|https:|token/);
+		assert.doesNotMatch(result.stderr, /stage=|reason=|動画照合|添付照合|https:|token/);
 		assert.ok(existsSync(path.join(s.dir, ".harness/merge-recovery-3.json")));
 		assert.equal(s.state().comments.length, 0);
 	} finally {
@@ -243,7 +243,7 @@ for (const [failure, expected] of [
 				...(failure === "notify" ? { CURL_FAIL: "1" } : {}),
 			});
 			assert.equal(result.code, expected, result.stderr);
-			assert.doesNotMatch(result.stderr, /stage=|reason=|段階=動画照合/);
+			assert.doesNotMatch(result.stderr, /stage=|reason=|段階=添付照合/);
 			assert.deepEqual(
 				s.state().labels.filter((l: string) => l.startsWith("harness:") && l !== "harness:merge-ok"),
 				["harness:awaiting-merge"],
@@ -276,7 +276,7 @@ test("M2: 静的未設定は4で全副作用ゼロ、プレースホルダーは
 	try {
 		const result = await s.call("harness-phase", args, { DISCORD_WEBHOOK_URL: "" });
 		assert.equal(result.code, 4, result.stderr);
-		assert.doesNotMatch(result.stderr, /stage=|reason=|段階=動画照合/);
+		assert.doesNotMatch(result.stderr, /stage=|reason=|段階=添付照合/);
 		assert.ok(!existsSync(s.env.MEDIA_LOG));
 		assert.equal(
 			(await s.call("harness-phase", [...args, "--comment", "【動きのない動画の場合だけ後半は変更"])).code,
@@ -323,16 +323,13 @@ test("M6: chat引数を厳密検査し、旧A/none/CI不良/直前変更を拒�
 	}
 });
 
-test("M1/M5/M6d: 小さなMP4を固定・再取得し同じコメントを完成、CDN URLは残さない", async () => {
+test("M1/M5/M6d: 小さなMP4を固定し、添付を確認して同じコメントを完成、CDN URLは残さない", async () => {
 	const s = setup();
 	try {
 		const file = path.join(s.dir, "input.mp4");
 		const original = readFileSync(path.join(root, "tests/harness/fixtures/media/tiny.mp4"));
 		writeFileSync(file, original);
-		const extra = {
-			NODE_OPTIONS: `${process.env.NODE_OPTIONS} --import=${root}/tests/harness/fixtures/media/receipt-fetch.ts`,
-		};
-		const result = await s.call("harness-phase", [...args, "--file", file], extra);
+		const result = await s.call("harness-phase", [...args, "--file", file]);
 		assert.equal(result.code, 0, result.stderr);
 		const state = s.state(),
 			body = state.comments[0].body;
@@ -340,8 +337,8 @@ test("M1/M5/M6d: 小さなMP4を固定・再取得し同じコメントを完成
 		assert.deepEqual(readFileSync(file), original);
 		assert.match(body, /https:\/\/discord.com\/channels\/900\/456\/789/);
 		assert.match(body, /demo-3-h264.mp4/);
-		assert.match(body, new RegExp(`${original.length} bytes / SHA-256: [a-f0-9]{64} / 再取得照合済み`));
-		assert.doesNotMatch(body, /cdn.discordapp.com|signature=|harness:pending/);
+		assert.match(body, /demo-3-h264.mp4 \/ 添付確認済み（ファイル名・content-type: video\/mp4）/);
+		assert.doesNotMatch(body, /cdn.discordapp.com|signature=|SHA-256|bytes|harness:pending/);
 		assert.deepEqual(state.labels, ["harness:awaiting-merge"]);
 		assert.equal(body.match(/sha=/g)?.length, 1);
 		assert.equal(state.comments.length, 1);
@@ -368,7 +365,7 @@ for (const [failure, expected] of [
 		try {
 			const result = await s.call("harness-phase", args, { GH_FAILURE: failure });
 			assert.equal(result.code, expected, result.stderr);
-			assert.doesNotMatch(result.stderr, /stage=|reason=|段階=動画照合/);
+			assert.doesNotMatch(result.stderr, /stage=|reason=|段階=添付照合/);
 			const state = s.state();
 			assert.notEqual((await s.call("harness-merge", ["3", "--chat-approval", "OK", "--attention", "A-1"])).code, 0);
 			if (["label-start", "label-left", "post"].includes(failure)) {
@@ -472,6 +469,8 @@ for (const [mode, expected] of [
 	["parent-missing", 7],
 	["wrong-channel", 7],
 	["no-attachments", 7],
+	["wrong-content-type", 7],
+	["wrong-filename", 7],
 ] as const) {
 	test(`M2/M4: webhook ${mode} は未完了を保持する`, async () => {
 		const s = setup();
@@ -480,7 +479,6 @@ for (const [mode, expected] of [
 			writeFileSync(file, readFileSync(path.join(root, "tests/harness/fixtures/media/tiny.mp4")));
 			const result = await s.call("harness-phase", [...args, "--file", file], {
 				CURL_MODE: mode,
-				NODE_OPTIONS: `${process.env.NODE_OPTIONS} --import=${root}/tests/harness/fixtures/media/receipt-fetch.ts`,
 			});
 			assert.equal(result.code, expected, result.stderr);
 			assert.match(s.state().comments.at(-1).body, /harness:pending/);

@@ -866,7 +866,7 @@ D="<echo で得た絶対パス>"; P="<無害化済みのプロジェクト名>"
 依頼とマージは対象の同じ worktree を cwd にして実行する。復旧未確認の状態ファイルもそこに置かれる。
 動画なしは `--file` を省く。フォアグラウンドで実行し、対象 Issue/PR/WT の終了値を保存し、**0 だけ**承認依頼済みと扱う。
 処理は静的通知先検査→merge-ok 取消し/他 phase ラベル除去/追跡 awaiting 確認→仮コメント pending→
-必須通知→添付の再取得・bytes/SHA-256 照合→同 ID のリンク/A 入り完成 PATCH→merge-ok 再取消し/最終ラベル確認。
+必須通知→投稿応答の添付（ファイル名・content-type）の確認→同 ID のリンク/A 入り完成 PATCH→merge-ok 再取消し/最終ラベル確認。
 PR 本文には「添付」だけで済ませず、harness-phase が生成する Discord メッセージリンクを使う。
 動画は Discord 保管、長文なら最後の投稿。署名付き CDN URL は PR に残さない。
 容量は notify.maxAttachMB の正整数 MiB（既定10）。上限内でも Discord の制限/権限で失敗し得る。
@@ -881,7 +881,7 @@ harness:merge-ok は動画なしも再依頼の開始時/完了時に外れる�
 
 失敗の仕分け:
 - 2: 引数/設定/雛形の未置換、6: ffprobe/ffmpeg/入力/容量。外部副作用前に止まる。道具導入・再録画等を行う。
-- 4: 通知、7: 投稿後の A/リンク/再取得照合/head/完成 PATCH、5: ラベル確認。最新 pending は inbox が missing-notify として返す。
+- 4: 通知、7: 投稿後の A/リンク/添付確認/head/完成 PATCH、5: ラベル確認。最新 pending は inbox が missing-notify として返す。
   最新が自分の失敗した依頼の pending なら、原因を直せたときだけ再実行し、直せなければ blocked にする。
   失敗 A は取下げ保証なし。OK を返しても未完了依頼はそのままではマージできない。A の偽回答や台帳編集で取り下げない。
   動画ありの pending（7）で、その A に本人の Discord の OK が既にあるときだけ、再依頼せず `harness-phase {n} awaiting-merge --pr <PR> --adopt-pending <A>` で完了できる（下の「未完了依頼の採用」）。
@@ -953,12 +953,12 @@ CI/mergeable/hook の拒否だけで同じ依頼/head なら、元の同じ A �
 新 head/新依頼には新回答が必要。拒否理由に従って直す（迂回しない）。「🔵 マージ完了」の Discord 通知は、`done` の報告を受けた
 engine が出すので、ここでは送らない。
 
-### 未完了依頼の採用（動画の再取得照合に失敗した pending）
+### 未完了依頼の採用（動画の添付の確認に失敗した pending）
 
 即時配送で本人の OK（meta.attention つき）を受けて `harness-merge --chat-approval ... --attention <A>` が `request-failed` または `recovery-unconfirmed` で拒否されたときだけ、
 同じ A で `harness-phase {n} awaiting-merge --pr <PR> --adopt-pending <A>` を**1回だけ**実行する（`<PR>` は `harness-merge` と同じ PR）。終了0なら同じ `harness-merge` を再実行する。
 非0・`採用不可 reason=...` は従来の Phase 5-4 の失敗仕分けへ進む（再試行を繰り返さない・手動 PATCH・復旧ファイルの手削除・GitHub 直接マージはしない）。
-採用は、動画ありの pending・現 head 一致・本人 OK 済みの同じ A（その pending コメントに結び付く）のときだけ成立し、完成本文に「照合は未了」と明記する。CI・mergeable・requiredChecks・beforeMerge・head と A の再検証は `harness-merge` が従来どおり行う。
+採用は、動画ありの pending・現 head 一致・本人 OK 済みの同じ A（その pending コメントに結び付く）のときだけ成立し、完成本文に「添付の確認は未了」と明記する。CI・mergeable・requiredChecks・beforeMerge・head と A の再検証は `harness-merge` が従来どおり行う。
 tick の `harness-inbox` が `adoptable-pending` を返したときは「採用できる」と窓口へ報告するだけで、採用はしない（窓口の明示の指示があるときだけ上の手順を実行する）。
 
 **head 変更前の確認**: main 取り込み、rebase、amend、競合修正、CI red の Codex 再依頼の直前には inbox を再読取りする。
@@ -983,7 +983,7 @@ git -C "$WT" fetch origin && git -C "$WT" merge origin/<base>
 Step 0、tick、即時配送は逐次処理する。`harness-inbox` の終了値が非0なら部分 JSONL を採用しない。
 - `merge-ng` は Phase 6 NG の既存処理。GitHub OK より台帳の非 OK 回答（resolvedAt）が新しければ `chat-not-approved` として共通通知へ回す。それ以外の `merge-ok` は GitHub の経路を優先し、台帳異常で新 A を作らない。
 - `chat-merge-ok` は同じ tick の Phase 6。open A は回答待ちで通知も再依頼もしない。
-- `adoptable-pending` は動画の照合に失敗して未完了だが、本人 OK 済みの A で採用できる印。採用せず窓口へ報告する（採用は Phase 6 の「未完了依頼の採用」）。
+- `adoptable-pending` は動画の添付の確認に失敗して未完了だが、本人 OK 済みの A で採用できる印。採用せず窓口へ報告する（採用は Phase 6 の「未完了依頼の採用」）。
 - `missing-attention` は正常台帳と attentionSeq の確認後の実不在だけ。同じ WT で現在のレビュー・humanChecks・依頼本文を再構成して Phase 5-4 を実行する。
   動画がある案件は現 head と合意範囲を照合し必要なら撮り直す。終了0、新完成marker、新 A を確認する。別 A・別 head への旧 OK の付け替えは禁止（同じ A の採用は付け替えではない）。
 - `attention-unavailable`（attention-seq-behind を含む）/`attention-mismatch` はその tick で再読取りし、home・設定・権限・scope を確認する。
