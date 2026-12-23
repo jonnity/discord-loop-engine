@@ -11,7 +11,20 @@
 //   journal/YYYY-MM-DD.md   起きたことの時系列
 //   learnings/failures.jsonl / rules.md   自己改善
 
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import {
+	appendFileSync,
+	closeSync,
+	existsSync,
+	lstatSync,
+	mkdirSync,
+	openSync,
+	readdirSync,
+	readFileSync,
+	renameSync,
+	unlinkSync,
+	writeFileSync,
+} from "node:fs";
 import path from "node:path";
 import type { WorkerPermissionMode } from "./config.ts";
 import { isObject, parseStrictJson } from "./harness-json.ts";
@@ -33,6 +46,11 @@ export interface Task {
 	updated: string;
 	next: string;
 	history: string[];
+	postMerge?: "pending" | "confirmed";
+	releaseTag?: string;
+	handoffTo?: string;
+	blockedAt?: string;
+	blockedBy?: string;
 }
 
 export type AttentionKind = "interview" | "merge" | "blocked" | "setup" | "permission" | "session";
@@ -50,6 +68,7 @@ export interface Attention {
 	status: "open" | "resolved";
 	createdAt: string;
 	resolvedAt?: string;
+	handedAt?: string;
 	answer?: string;
 	messageId?: string;
 	/** 分割投稿の全メッセージの ID（送信順）。リアクションの逆引き用。無い古い項目は messageId だけで引く */
@@ -149,13 +168,57 @@ export const KIND_LABEL: Record<AttentionKind, string> = {
 	session: "セッションの確認",
 };
 
-function writeAtomic(file: string, content: string) {
+function writeAtomic(file: string, content: string, mode = 0o666) {
 	mkdirSync(path.dirname(file), { recursive: true });
-	const tmp = `${file}.tmp-${process.pid}`;
-	writeFileSync(tmp, content);
-	// 途中で落ちても、元のファイルか新しいファイルのどちらかが必ず残る
-	renameSync(tmp, file);
+	const tmp = `${file}.tmp-${randomUUID()}`;
+	const fd = openSync(tmp, "wx", mode);
+	let renamed = false;
+	try {
+		try {
+			writeFileSync(fd, content);
+		} finally {
+			closeSync(fd);
+		}
+		// 途中で落ちても、元のファイルか新しいファイルのどちらかが必ず残る
+		renameSync(tmp, file);
+		renamed = true;
+	} finally {
+		if (!renamed) unlinkSync(tmp);
+	}
 }
+
+export function validTimestamp(value: unknown): value is string {
+	if (typeof value !== "string" || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z$/.test(value)) return false;
+	const time = Date.parse(value);
+	return Number.isFinite(time) && new Date(time).toISOString().slice(0, 19) === value.slice(0, 19);
+}
+
+export function validTag(value: string) {
+	return (
+		value.length > 0 &&
+		value === value.trim() &&
+		value.length <= 255 &&
+		!/\p{Cc}|\p{Surrogate}|[\u2028\u2029]/u.test(value)
+	);
+}
+
+const extraKeys = ["postMerge", "releaseTag", "handoffTo", "blockedAt", "blockedBy"] as const;
+function validExtra(t: Partial<Task>) {
+	return (
+		(!t.postMerge || ["pending", "confirmed"].includes(t.postMerge)) &&
+		(!t.releaseTag || validTag(t.releaseTag)) &&
+		(!t.handoffTo || /^T-0*[1-9]\d*$/.test(t.handoffTo)) &&
+		(!t.blockedAt || validTimestamp(t.blockedAt)) &&
+		(!t.blockedBy || /^(?:A-|pr:)[1-9]\d*$/.test(t.blockedBy))
+	);
+}
+
+export interface NoticeRecord {
+	key: string;
+	stage: "claimed" | "accepted";
+	at: string;
+}
+export type MergeScope = Pick<Attention, "project" | "taskId" | "issue" | "pr"> & { repo: string; attentionId: string };
 
 function readJson<T>(file: string, fallback: T): T {
 	try {
@@ -414,16 +477,19 @@ export class Ledger {
 
 	static renderTask(t: Task): string {
 		const head = ["id", "project", "issue", "pr", "title", "status", "phase", "waiting", "created", "updated"] as const;
-		const fm = head.map((k) => `${k}: ${String(t[k] ?? "").replace(/\n/g, " ")}`).join("\n");
+		const fm = [...head, ...extraKeys.filter((k) => t[k])]
+			.map((k) => `${k}: ${String(t[k] ?? "").replace(/\n/g, " ")}`)
+			.join("\n");
 		return `---\n${fm}\n---\n## 次にやること\n${t.next || "-"}\n\n## 経緯\n${t.history.map((h) => `- ${h}`).join("\n")}\n`;
 	}
 
 	static parseTask(text: string, strict = false): Task | null {
 		const m = /^---\n([\s\S]*?)\n---\n([\s\S]*)$/.exec(text);
 		if (!m) return null;
-		const fields: Record<string, string> = {};
+		const fields: Record<string, string> = Object.create(null);
 		for (const line of (m[1] as string).split("\n")) {
 			const i = line.indexOf(":");
+			if (strict && i <= 0) return null;
 			if (i > 0) {
 				const key = line.slice(0, i).trim();
 				if (strict && Object.hasOwn(fields, key)) return null;
@@ -438,6 +504,8 @@ export class Ledger {
 				![fields.issue, fields.pr].every(isWakeLink))
 		)
 			return null;
+		const extra = Object.fromEntries(extraKeys.filter((k) => fields[k]).map((k) => [k, fields[k]])) as Partial<Task>;
+		if (strict && !validExtra(extra)) return null;
 		const body = m[2] as string;
 		const next = /## 次にやること\n([\s\S]*?)\n\n## 経緯/.exec(body)?.[1]?.trim() ?? "";
 		const history = (/## 経緯\n([\s\S]*)$/.exec(body)?.[1] ?? "")
@@ -445,6 +513,7 @@ export class Ledger {
 			.filter((l) => l.startsWith("- "))
 			.map((l) => l.slice(2));
 		return {
+			...extra,
 			id: fields.id ?? "",
 			project: fields.project ?? "",
 			issue: fields.issue ?? "",
@@ -458,6 +527,41 @@ export class Ledger {
 			next: next === "-" ? "" : next,
 			history,
 		};
+	}
+
+	// 通常表示の欠損時の代替値を、修正や解消の根拠にしない。
+	strictTask(id: string) {
+		if (!/^T-0*[1-9]\d*$/.test(id)) throw new WakeLedgerFormat();
+		const file = this.taskFile(id);
+		if (!lstatSync(file).isFile()) throw new WakeLedgerFormat();
+		const text = readFileSync(file, "utf8");
+		const task = Ledger.parseTask(text, true);
+		if (
+			!task ||
+			task.id !== id ||
+			!/^---\n[\s\S]*?\n---\n## 次にやること\n[\s\S]*?\n\n## 経緯\n/.test(text) ||
+			!validTimestamp(task.created) ||
+			!validTimestamp(task.updated) ||
+			text.includes("\r")
+		)
+			throw new WakeLedgerFormat();
+		return { task, text };
+	}
+
+	taskSnapshot() {
+		const rows = new Map<string, ReturnType<Ledger["strictTask"]>>();
+		let incomplete = false;
+		for (const file of readdirSync(path.join(this.dir, "tasks"))
+			.filter((f) => /^T-.*\.md$/.test(f))
+			.sort()) {
+			const id = file.slice(0, -3);
+			try {
+				rows.set(id, this.strictTask(id));
+			} catch {
+				incomplete = true;
+			}
+		}
+		return { rows, incomplete };
 	}
 
 	tasks(): Task[] {
@@ -560,8 +664,11 @@ export class Ledger {
 		issue?: string;
 		status?: TaskStatus;
 		next?: string;
+		postMerge?: Task["postMerge"];
+		releaseTag?: string;
 		note?: string;
 	}) {
+		if (!validExtra(input)) throw Error("後工程の指定が不正です");
 		const seq = this.state().taskSeq + 1;
 		this.saveState({ taskSeq: seq });
 		const t: Task = {
@@ -576,6 +683,8 @@ export class Ledger {
 			created: this.iso(),
 			updated: this.iso(),
 			next: input.next ?? "",
+			...(input.postMerge ? { postMerge: input.postMerge } : {}),
+			...(input.releaseTag ? { releaseTag: input.releaseTag } : {}),
 			history: [`${this.stamp()} ${input.note ?? "受け付け"}`],
 		};
 		writeAtomic(this.taskFile(t.id), Ledger.renderTask(t));
@@ -584,11 +693,34 @@ export class Ledger {
 	}
 
 	updateTask(id: string, patch: Partial<Omit<Task, "id" | "history" | "created">>, note?: string): Task {
-		const t = this.task(id);
-		if (!t) throw new Error(`タスク ${id} がありません`);
-		const next: Task = { ...t, ...patch, updated: this.iso() };
-		if (note) next.history = [...t.history, `${this.stamp()} ${note}`];
-		writeAtomic(this.taskFile(id), Ledger.renderTask(next));
+		const { task: t, text } = this.strictTask(id);
+		const changes = { ...patch, updated: this.iso() };
+		if (!validExtra(changes)) throw Error("台帳の追加項目が不正です");
+		// 未知の項目や複数行の経緯を再構築で落とさない。値に含まれる $ 等は置換式として解釈しない。
+		const end = text.indexOf("\n---\n", 4);
+		const lines = text.slice(4, end).split("\n");
+		let body = text.slice(end);
+		for (const [key, value] of Object.entries(changes)) {
+			if (key === "next") {
+				body = body.replace(/^(\n---\n## 次にやること\n)[\s\S]*?(\n\n## 経緯\n)/, (_, a, b) => a + (value || "-") + b);
+				continue;
+			}
+			if (value && /[\r\n]/.test(value)) throw Error("台帳のヘッダに改行は使えません");
+			const index = lines.findIndex((l) => l.split(":", 1)[0]?.trim() === key);
+			const line = `${key}: ${value ?? ""}`;
+			if (index >= 0) lines[index] = line;
+			else if (value) lines.push(line);
+		}
+		if (note) body += `${body.endsWith("\n") ? "" : "\n"}- ${this.stamp()} ${note}\n`;
+		const output = `---\n${lines.join("\n")}${body}`;
+		const next = Ledger.parseTask(output, true);
+		if (!next || next.id !== id || next.project !== (patch.project ?? t.project)) throw new WakeLedgerFormat();
+		for (const [key, value] of Object.entries(changes)) {
+			const expected = key === "next" && value?.trim() === "-" ? "" : (value?.trim() ?? "");
+			if ((next[key as keyof Task] ?? "") !== expected) throw new WakeLedgerFormat();
+		}
+		writeAtomic(this.taskFile(id), output);
+		if (this.strictTask(id).text !== output) throw new WakeLedgerFormat();
 		if (note) this.journal(`${id} [${next.project}] ${note}`);
 		return next;
 	}
@@ -606,8 +738,94 @@ export class Ledger {
 		return readJson<Attention[]>(path.join(this.dir, "attention.json"), []);
 	}
 
+	strictAttention(): Attention[] {
+		const file = path.join(this.dir, "attention.json");
+		if (lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) throw new WakeLedgerFormat();
+		const list = wakeJson(wakeReadText(file) ?? "[]");
+		const seen = new Set<string>();
+		if (!Array.isArray(list)) throw new WakeLedgerFormat();
+		for (const a of list as unknown[]) {
+			if (
+				!wakeAttention(a) ||
+				seen.has(a.id) ||
+				!/^A-[1-9]\d*$/.test(a.id) ||
+				typeof a.title !== "string" ||
+				typeof a.url !== "string" ||
+				(a.taskId !== "" && !/^T-0*[1-9]\d*$/.test(a.taskId)) ||
+				!validTimestamp(a.createdAt) ||
+				(a.resolvedAt !== undefined && !validTimestamp(a.resolvedAt)) ||
+				(a.handedAt !== undefined && !validTimestamp(a.handedAt)) ||
+				(a.status === "open" && (a.resolvedAt || a.handedAt || a.answer))
+			)
+				throw new WakeLedgerFormat();
+			seen.add(a.id);
+		}
+		return list;
+	}
+
+	listedAttention() {
+		const md = wakeReadText(path.join(this.dir, "attention.md"));
+		if (md === undefined) {
+			if (existsSync(path.join(this.dir, "attention.json"))) throw new WakeLedgerFormat();
+			return new Set<string>();
+		}
+		if (!md.startsWith("# あなた待ち\n\n")) throw new WakeLedgerFormat();
+		return new Set([...md.matchAll(/^- \*\*(A-[1-9]\d*)\*\* /gm)].map((m) => m[1] as string));
+	}
+
+	handed(id: string) {
+		const list = this.strictAttention();
+		const a = list.find((x) => x.id === id);
+		if (!a || a.status !== "resolved" || !a.answer?.trim() || !a.resolvedAt || a.handedAt) return;
+		a.handedAt = this.iso();
+		this.saveAttention(list);
+		return a;
+	}
+
+	resolveMergedAttention(scope: MergeScope): Attention[] {
+		const list = this.strictAttention();
+		const matches = list.filter(
+			(a) =>
+				a.status === "open" &&
+				a.kind === "merge" &&
+				a.project === scope.project &&
+				a.taskId === scope.taskId &&
+				a.issue === scope.issue &&
+				a.pr === scope.pr,
+		);
+		const a = matches[0];
+		if (
+			!a ||
+			matches.length !== 1 ||
+			a.id !== scope.attentionId ||
+			!a.taskId ||
+			![a.issue, a.pr].every((n) => /^[1-9]\d*$/.test(n))
+		)
+			return [];
+		const t = this.strictTask(a.taskId).task;
+		if (
+			t.project !== a.project ||
+			t.issue !== a.issue ||
+			t.pr !== a.pr ||
+			!this.wakeProjects().some((p) => p.name === a.project && p.repo === scope.repo)
+		)
+			return [];
+		a.status = "resolved";
+		a.resolvedAt = this.iso();
+		a.answer = "（PR merged）";
+		this.saveAttention(list);
+		return [a];
+	}
+
+	refreshAttentionList() {
+		this.writeAttentionList(this.strictAttention());
+	}
+
 	private saveAttention(list: Attention[]) {
 		writeAtomic(path.join(this.dir, "attention.json"), `${JSON.stringify(list, null, 2)}\n`);
+		this.writeAttentionList(list);
+	}
+	private writeAttentionList(list: Attention[]) {
 		const open = list.filter((a) => a.status === "open");
 		const md = open.length
 			? open
@@ -708,6 +926,49 @@ export class Ledger {
 			if (a.project === project && a.pr === pr && a.kind === "merge" && !a.issue && !a.taskId)
 				this.resolveAttention(a.id, answer);
 		}
+	}
+
+	readNotices(): NoticeRecord[] {
+		const file = path.join(this.dir, "task-reconcile.json");
+		if (lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) throw new WakeLedgerFormat();
+		const text = wakeReadText(file);
+		if (text === undefined) return [];
+		const data = wakeJson(text);
+		if (!isObject(data) || Object.keys(data).length !== 2 || data.version !== 1 || !Array.isArray(data.active))
+			throw new WakeLedgerFormat();
+		const seen = new Set<string>();
+		for (const row of data.active as unknown[]) {
+			if (
+				!isObject(row) ||
+				Object.keys(row).length !== 3 ||
+				typeof row.key !== "string" ||
+				seen.has(row.key) ||
+				!validTimestamp(row.at) ||
+				(row.stage !== "claimed" && row.stage !== "accepted")
+			)
+				throw new WakeLedgerFormat();
+			const key = wakeJson(row.key);
+			if (
+				!Array.isArray(key) ||
+				key.length !== 5 ||
+				JSON.stringify(key) !== row.key ||
+				!key[0] ||
+				!key[2] ||
+				!key.slice(0, 3).every((x) => typeof x === "string") ||
+				!Array.isArray(key[3]) ||
+				!key[3].length ||
+				new Set(key[3]).size !== key[3].length ||
+				!key[3].every((id: unknown) => typeof id === "string" && /^T-\d+$/.test(id)) ||
+				typeof key[4] !== "string"
+			)
+				throw new WakeLedgerFormat();
+			seen.add(row.key);
+		}
+		return data.active;
+	}
+
+	saveNotices(active: NoticeRecord[]) {
+		writeAtomic(path.join(this.dir, "task-reconcile.json"), `${JSON.stringify({ version: 1, active })}\n`, 0o600);
 	}
 
 	// --- outbox（worker が起動していない間の指示） -------------------------------------

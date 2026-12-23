@@ -317,3 +317,19 @@ test("phaseRefreshSeen は任意項目で、無い・旧形式の state.json を
 		assert.equal(readFileSync(file, "utf8"), broken, "読むだけでは書き換えない");
 	}
 });
+
+test("T1 新旧台帳を再読取し、任意項目と未知の記録を維持する", () => {
+	const l = fresh(),
+		t = l.createTask({ project: "p", issue: "0", title: "旧" });
+	const file = path.join(l.dir, "tasks", `${t.id}.md`);
+	const md = readFileSync(file, "utf8");
+	assert.doesNotMatch(md, /postMerge/);
+	writeFileSync(file, `${md.replace("id:", "privateKey: 値\nid:")}続き\n`);
+	l.updateTask(t.id, { postMerge: "pending", releaseTag: "v1", next: "配布" });
+	l.updateTask(t.id, { title: "新" }, "更新");
+	const back = new Ledger(l.dir).task(t.id);
+	assert.equal(back?.issue, "0");
+	assert.equal(back?.postMerge, "pending");
+	assert.equal(back?.releaseTag, "v1");
+	assert.match(readFileSync(file, "utf8"), /privateKey: 値[\s\S]*続き\n- /);
+});

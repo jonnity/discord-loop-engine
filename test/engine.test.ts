@@ -3203,3 +3203,61 @@ for (let attempt = 1; attempt <= 3; attempt++) {
 		}
 	});
 }
+
+test("T1/T6 実 channel の後工程登録と窓口だけへの重複通知", async () => {
+	const { engine, home } = setupEngine();
+	await engine.start();
+	const c = startChannel(home, { DLE_ROLE: "concierge" });
+	const w = startChannel(home, { DLE_ROLE: "worker", DLE_PROJECT: "p" });
+	try {
+		await until(() => engine.sessions.has("concierge") && engine.sessions.has("p"));
+		const created = await c.tool("task_create", {
+			project: "p",
+			issue: "7",
+			title: "公開",
+			postMerge: "pending",
+			next: "反映",
+		});
+		assert.equal(created.isError, false, created.text);
+		const t = engine.ledger.tasks()[0];
+		assert.ok(t);
+		const result = await w.tool("report", { task_id: t.id, postMerge: "pending", next: "配布", releaseTag: "v7" });
+		assert.equal(result.isError, false, result.text);
+		assert.equal(engine.ledger.task(t.id)?.releaseTag, "v7");
+		engine.ledger.createTask({ project: "p", issue: "7", title: "別件" });
+		await engine.reconcileTasks();
+		const event = await c.event((p) => (p.meta as Record<string, string>).kind === "task-reconcile");
+		assert.equal(event.meta.task_ids, "T-0001,T-0002");
+		assert.equal(event.meta.attention, undefined);
+		assert.equal(event.meta.verified, undefined);
+		assert.match(event.content, /重複/);
+	} finally {
+		w.stop();
+		c.stop();
+		await engine.stop();
+	}
+});
+
+test("T3 blocked 依頼の投稿中に回答が届けば、投稿後の待ちと遅い phase は復活しない", async () => {
+	const { engine, rest } = setupEngine();
+	const task = engine.ledger.createTask({ project: "proj", issue: "7", title: "題", status: "blocked" });
+	let release = () => {};
+	let sending = false;
+	rest.hooks.send = () =>
+		new Promise<void>((r) => {
+			release = r;
+			sending = true;
+		});
+	const opened = openGate(engine, "blocked", "7", { pr: "3" });
+	await until(() => sending);
+	await engine.call(CONCIERGE, "attention_answer", { id: "A-1", answer: "再開" });
+	release();
+	await opened;
+	await engine.call(CLI, "notify", { project: "proj", event: "phase", phase: "blocked", issue: "7", pr: "3" });
+	const current = engine.ledger.task(task.id);
+	assert.equal(current?.status, "ai-working");
+	assert.equal(current?.phase, "");
+	assert.equal(current?.waiting, "");
+	assert.equal(current?.pr, "3");
+	assert.equal(reacts(rest).length, 1);
+});

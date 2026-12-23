@@ -1732,3 +1732,14 @@ test("engine 担当の起動・復帰・終了は CronCreate をせず予約モ�
 	assert.ok(section(loop, "### 0. heartbeat", "### 1.").includes("scheduler=engine"));
 	assert.match(section(loop, "## 終了条件"), /現在の tick[\s\S]*?後続のイベント/);
 });
+
+test("T7 後工程と照合の指示は窓口、通常・独自の worker に届く", () => {
+	const read = (file: string) => readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
+	const channel = read("channel/server.ts");
+	for (const doc of [skill, read("skills/issue-loop/SKILL.md"), channel]) {
+		for (const word of ["postMerge", "pending", "confirmed", "task_id", "next"]) assert.ok(doc.includes(word), word);
+	}
+	assert.match(section(skill, "### 5-4.", "## Phase 6:"), /postMerge/);
+	assert.match(section(skill, "## Phase 6:", "### 未完了依頼"), /task_get/);
+	for (const doc of [read("skills/concierge/SKILL.md"), channel]) assert.match(doc, /task-reconcile/);
+});

@@ -306,6 +306,12 @@ PR の CI が失敗したら（購読イベント、または tick ごとの `gh
 
 ### 5'. engine との連携（discord-loop-engine の worker として動いているとき）
 
+復帰時と tick の節目では `tasks_list` と `task_get` から、Closed の Issue も含めて自分の後工程と next を確認する。
+要件確認で残作業の有無を調べ、承認依頼前に同じ task_id への `report` で `postMerge: "pending"` と具体的な next を保存し、読み返す。
+登録失敗なら進めず窓口へ。即時の OK、tick、GitHub 承認、明示 PR、手動マージでも issue-cycle の Phase 6 に従う。
+マージだけで done にしない。公開失敗なら同じ ID に blocked、原因と再開条件を記録する。
+許可された公開・反映を確認してから、同じ task_id に `postMerge: "confirmed"`、`status: "done"` と確認根拠の note をまとめて報告する。
+
 環境変数 `DLE_ROLE=worker` で起動されたセッションは、discord-loop-engine の worker。
 **ユーザーとは直接話さない**（Discord に投稿するツールは持たない）。人とのやり取りは窓口と engine が受け持つ。
 
