@@ -3261,3 +3261,26 @@ test("T3 blocked 依頼の投稿中に回答が届けば、投稿後の待ちと
 	assert.equal(current?.pr, "3");
 	assert.equal(reacts(rest).length, 1);
 });
+
+test("画面付き通知: 抜粋は Discord に 1 通だけ送り、journal には種別と成否しか残さない。失敗しても再投稿しない", async () => {
+	const { engine, rest, home } = setupEngine();
+	const sends = () => rest.calls.filter((c) => c.kind === "send");
+	engine.screenNotice("w", {
+		kind: "wake",
+		detail: "screen-changing",
+		elapsedMinutes: 15,
+		view: { kind: "real", head: "ひみつの書きかけ" },
+	});
+	await until(() => sends().length === 1);
+	assert.match(sends()[0]?.content ?? "", /15 分見送り中（screen-changing）/);
+	assert.match(sends()[0]?.content ?? "", /real『ひみつの書きかけ』/);
+	await until(() => /画面付き通知/.test(journal(home)));
+	assert.doesNotMatch(journal(home), /ひみつの書きかけ/);
+	rest.hooks.send = async () => {
+		throw new Error("secret-body-from-discord");
+	};
+	engine.screenNotice("w", { kind: "channel", reason: "unexpected", head: "ひみつの先頭" });
+	await until(() => /投稿失敗/.test(journal(home)));
+	assert.doesNotMatch(journal(home), /secret-body-from-discord|ひみつの先頭/);
+	assert.equal(sends().length, 1, "失敗後に自動で再投稿しない");
+});

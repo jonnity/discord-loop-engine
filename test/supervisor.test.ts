@@ -11,13 +11,27 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { DEFAULT_WORKER_LIMIT, type WorkerLimit } from "../src/limit.ts";
 import { pressure } from "../src/refresh.ts";
-import { type LimitedEntry, type RefreshResult, type SessionTarget, Supervisor, shq } from "../src/supervisor.ts";
+import {
+	type LimitedEntry,
+	type RefreshResult,
+	type ScreenNotice,
+	type SessionTarget,
+	Supervisor,
+	shq,
+} from "../src/supervisor.ts";
 
 function setup(opts: { windows?: string[] | null; live?: Set<string>; pane?: string } = {}) {
 	let now = 0;
 	const calls: string[][] = [];
 	const notes: [string, string][] = [];
-	const state = { windows: opts.windows ?? null, pane: opts.pane ?? "" };
+	const notices: ScreenNotice[] = [];
+	const state = {
+		windows: opts.windows ?? null,
+		pane: opts.pane ?? "",
+		// display-message の応答（pane_id・dead・mode・input_off・sync・window_panes）
+		paneInfo: "%3\t0\t0\t0\t0\t1",
+		failEnter: false,
+	};
 	const live = opts.live ?? new Set<string>();
 	const targets: SessionTarget[] = [
 		{ name: "kishimen-tool", cwd: "/w/k", command: "claude --x", initialPrompt: "/discord-loop-engine:issue-loop" },
@@ -28,12 +42,15 @@ function setup(opts: { windows?: string[] | null; live?: Set<string>; pane?: str
 		tmux: async (args) => {
 			calls.push(args);
 			if (args[0] === "capture-pane") return { ok: true, stdout: state.pane };
+			if (args[0] === "display-message") return { ok: true, stdout: state.paneInfo };
+			if (args[0] === "send-keys" && state.failEnter) return { ok: false, stdout: "" };
 			if (args[0] === "list-windows")
 				return state.windows === null ? { ok: false, stdout: "" } : { ok: true, stdout: state.windows.join("\n") };
 			return { ok: true, stdout: "" };
 		},
 		isLive: (n) => live.has(n),
 		notify: (n, t) => notes.push([n, t]),
+		onScreenNotice: (_n, x) => notices.push(x),
 		now: () => now,
 		promptDelayMs: 0,
 	});
@@ -41,6 +58,7 @@ function setup(opts: { windows?: string[] | null; live?: Set<string>; pane?: str
 		sup,
 		calls,
 		notes,
+		notices,
 		state,
 		live,
 		advance: (ms: number) => {
@@ -86,7 +104,7 @@ test("開発用 channel の確認にだけ Enter で答える", async () => {
 	await sup.tick();
 	assert.deepEqual(
 		calls.filter((c) => c[0] === "send-keys"),
-		[["send-keys", "-t", "dle:dle-kishimen-tool", "Enter"]],
+		[["send-keys", "-t", "%3", "Enter"]],
 	);
 	const other = setup({ windows: [] });
 	await other.sup.tick();
@@ -608,8 +626,10 @@ function wakeSetup(
 		live: o.live ?? true,
 		fail: o.failFlags ?? new Set<string>(),
 		now: 10 * 60_000,
+		mono: 0,
 		status: o.status ?? "idle",
 	};
+	const notices: ScreenNotice[] = [];
 	const sup = new Supervisor({
 		tmuxSession: "dle",
 		targets: () => [
@@ -651,6 +671,8 @@ function wakeSetup(
 		isLive: () => state.live,
 		notify: () => {},
 		onWakeSkipped: (_n, r) => skipped.push(r),
+		onScreenNotice: (_n, x) => notices.push(x),
+		monotonicNow: () => state.mono,
 		now: () => state.now,
 		promptDelayMs: 0,
 		wait: async () => o.onWait?.(),
@@ -663,6 +685,7 @@ function wakeSetup(
 		sup,
 		calls,
 		skipped,
+		notices,
 		limits,
 		gaveUps,
 		state,
@@ -1731,13 +1754,13 @@ test("起こし(ゴースト): 実入力に dim の補完が続く画面は人�
 	assert.deepEqual(c.log, ["deferred:input"]);
 });
 
-test("起こし(ゴースト): 淡色の候補だけで idle でないときの見送り理由は input ではなく busy", async () => {
+test("起こし(ゴースト): 淡色の候補だけで idle でないときの見送り理由は input ではなく session-busy", async () => {
 	const h = wakeSetup({ panes: [GHOST_PLAIN], styled: [GHOST], status: "busy" });
 	const c = codexRequest();
 	h.sup.requestCodexWake("w", c.request);
 	await h.sup.wakeTarget("w");
 	assert.deepEqual(h.keys(), []);
-	assert.deepEqual(c.log, ["deferred:busy"]);
+	assert.deepEqual(c.log, ["deferred:session-busy"]);
 });
 
 test("起こし(ゴースト): 送る直前にゴーストが実入力に変わったら送らない", async () => {
@@ -1795,4 +1818,223 @@ test("起こし(ゴースト): 送信後の画面がゴーストなら Enter を
 	await h.sup.wakeTick();
 	assert.deepEqual(h.keys(), [`-l ${WAKE}`, "Enter"]);
 	assert.deepEqual(h.skipped, []);
+});
+
+// --- 見送りの原因別ラベルと 15 分通知（#122） ------------------------------------------------
+test("見送り理由: 取得失敗・画面が動く・session busy は実際の原因で返す（文字があっても input にしない）", async () => {
+	for (const [panes, detail] of [
+		[[null], "capture-failed"],
+		[["会話\n❯ 書きかけ", "会話 2\n❯ 書きかけ"], "screen-changing"],
+	] as const) {
+		const h = wakeSetup({ panes: [...panes] });
+		const c = codexRequest();
+		h.sup.requestCodexWake("w", c.request);
+		await h.sup.wakeTarget("w");
+		assert.deepEqual(h.keys(), []);
+		assert.deepEqual(c.log, [`deferred:${detail}`]);
+	}
+});
+
+test("見送り通知: 899999ms では通知せず、900000ms で 1 回。同じ状態では増えない", async () => {
+	const h = wakeSetup({ panes: [GHOST_PLAIN], styled: [GHOST], status: "busy" });
+	h.sup.requestWake("w", "dispatch");
+	await h.sup.wakeTick();
+	h.state.mono = 899_999;
+	await h.sup.wakeTick();
+	assert.equal(h.notices.length, 0);
+	h.state.mono = 900_000;
+	await h.sup.wakeTick();
+	assert.deepEqual(h.notices, [
+		{ kind: "wake", detail: "session-busy", elapsedMinutes: 15, view: { kind: "ghost", head: WAKE } },
+	]);
+	h.state.mono = 900_000 + 59 * MIN;
+	await h.sup.wakeTick();
+	assert.equal(h.notices.length, 1);
+	assert.deepEqual(h.keys(), []);
+});
+
+test("見送り通知: 状態が ghost から real に変わったら再通知し、そこから 60 分で再々通知", async () => {
+	const real = ghostScreen("\x1b[39m❯\u00A0書きかけ");
+	const h = wakeSetup({ panes: [GHOST_PLAIN], styled: [GHOST], status: "busy" });
+	h.sup.requestWake("w", "dispatch");
+	await h.sup.wakeTick();
+	h.state.mono = 15 * MIN;
+	await h.sup.wakeTick();
+	h.state.panes = [plainScreen(real)];
+	h.state.styled = [real];
+	h.state.i = 0;
+	h.state.si = 0;
+	h.state.mono = 20 * MIN;
+	await h.sup.wakeTick();
+	assert.equal(h.notices.length, 2);
+	assert.deepEqual(h.notices[1], {
+		kind: "wake",
+		detail: "input",
+		elapsedMinutes: 20,
+		view: { kind: "real", head: "書きかけ" },
+	});
+	h.state.mono = 80 * MIN - 1;
+	await h.sup.wakeTick();
+	assert.equal(h.notices.length, 2);
+	h.state.mono = 80 * MIN;
+	await h.sup.wakeTick();
+	assert.equal(h.notices.length, 3);
+});
+
+test("見送り通知: 送信に成功したら計測を捨て、次の見送りは 0 から数える", async () => {
+	const h = wakeSetup({ panes: [GHOST_PLAIN], styled: [GHOST], status: "busy" });
+	h.sup.requestWake("w", "dispatch");
+	await h.sup.wakeTick();
+	h.state.mono = 10 * MIN;
+	h.state.status = "idle";
+	await h.sup.wakeTick();
+	assert.equal(h.keys().length, 2);
+	h.state.status = "busy";
+	h.sup.requestWake("w", "dispatch");
+	h.advance(MIN);
+	await h.sup.wakeTick();
+	h.state.mono = 20 * MIN;
+	await h.sup.wakeTick();
+	assert.equal(h.notices.length, 0, "成功で計測が戻っているので、10 分後にはまだ通知しない");
+});
+
+test("見送り通知: Codex は試行ごとに要求を外されても、15 分で 1 回通知する", async () => {
+	const h = wakeSetup({ panes: [GHOST_PLAIN], styled: [GHOST], status: "busy" });
+	const c = codexRequest();
+	for (const at of [0, 5 * MIN, 15 * MIN]) {
+		h.state.mono = at;
+		h.sup.requestCodexWake("w", c.request);
+		await h.sup.wakeTarget("w");
+		h.sup.cancelCodexWake("w");
+	}
+	assert.equal(h.notices.length, 1);
+	h.state.mono = 16 * MIN;
+	await h.sup.tick();
+	assert.equal(h.notices.length, 1, "要求が外れている間の tick でも重複しない");
+});
+
+test("見送り通知: offline の tick でも、続いている見送りを取りこぼさない", async () => {
+	const h = wakeSetup({ panes: [GHOST_PLAIN], styled: [GHOST], status: "busy" });
+	h.sup.requestWake("w", "dispatch");
+	await h.sup.wakeTick();
+	h.state.live = false;
+	h.state.mono = 15 * MIN;
+	await h.sup.tick();
+	assert.equal(h.notices.length, 1);
+});
+
+test("見送り通知: 要求が全て無くなれば通知しない", async () => {
+	const h = wakeSetup({ panes: [GHOST_PLAIN], styled: [GHOST], status: "busy" });
+	const c = codexRequest();
+	h.sup.requestCodexWake("w", c.request);
+	await h.sup.wakeTarget("w");
+	c.stop();
+	h.state.mono = 20 * MIN;
+	await h.sup.wakeTarget("w");
+	assert.equal(h.notices.length, 0);
+});
+
+// --- 開発用 channel の確認（#122） ---------------------------------------------------------
+const DEV_KNOWN = "WARNING: Loading development channels\n❯ 1. I am using this for local development\n  2. Exit";
+const sends = (calls: string[][]) => calls.filter((c) => c[0] === "send-keys");
+
+async function devSetup(pane: string, windows = ["dle-kishimen-tool"]) {
+	const h = setup({ windows, pane });
+	return h;
+}
+
+test("開発用 channel: 想定外の文言ならキーを送らず、先頭付きで 1 回だけ知らせ、汎用の未接続案内を重ねない", async () => {
+	const pane = DEV_KNOWN.replace("❯ 1.", "  1.").replace("  2.", "❯ 2.");
+	const h = await devSetup(pane);
+	await h.sup.tick();
+	await h.sup.tick();
+	h.advance(4 * MIN);
+	await h.sup.tick();
+	assert.deepEqual(sends(h.calls), []);
+	assert.equal(h.notices.length, 1);
+	assert.equal(h.notices[0]?.kind, "channel");
+	assert.match(h.notices[0]?.kind === "channel" ? h.notices[0].head : "", /WARNING: Loading development channels/);
+	assert.equal(h.notes.length, 0);
+});
+
+test("開発用 channel: 照合できない pane（複数 pane・入力停止・dead・空応答）には送らない", async () => {
+	for (const info of ["", "%3\t0\t0\t0\t0\t2", "%3\t1\t0\t0\t0\t1", "%3\t0\t0\t1\t0\t1", "x\t0\t0\t0\t0\t1"]) {
+		const h = await devSetup(DEV_KNOWN);
+		h.state.paneInfo = info;
+		await h.sup.tick();
+		assert.deepEqual(sends(h.calls), [], info);
+	}
+});
+
+test("開発用 channel: 見出しだけ・Exit 選択・履歴の引用では送らない", async () => {
+	for (const pane of [
+		"WARNING: Loading development channels",
+		"❯ 1. I am using this for local development",
+		DEV_KNOWN.replace("❯ 1.", "  1.").replace("  2.", "❯ 2."),
+		"会話\n> WARNING: Loading development channels の確認に答えて",
+	]) {
+		const h = await devSetup(pane);
+		await h.sup.tick();
+		assert.deepEqual(sends(h.calls), [], pane);
+	}
+});
+
+test("開発用 channel: 送信に失敗したら成功扱いにせず、繰り返さず、人に知らせる", async () => {
+	const h = await devSetup(DEV_KNOWN);
+	h.state.failEnter = true;
+	await h.sup.tick();
+	await h.sup.tick();
+	assert.equal(sends(h.calls).length, 1);
+	assert.deepEqual(
+		h.notices.map((n) => (n.kind === "channel" ? n.reason : n.kind)),
+		["send-error"],
+	);
+	assert.equal(h.notes.length, 0);
+});
+
+test("開発用 channel: engine 再起動後に引き継いだ窓（起動時刻なし）も、3 分超の未接続を案内する", async () => {
+	const h = await devSetup("trust this folder?");
+	await h.sup.tick();
+	assert.equal(h.notes.length, 0);
+	h.advance(4 * MIN);
+	await h.sup.tick();
+	await h.sup.tick();
+	assert.equal(h.notes.length, 1);
+});
+
+test("見送り理由: 会話ログが直近なら transcript-recent、実入力＋dim・色付きは input。どれもキー 0", async () => {
+	const real = ghostScreen("\x1b[39m❯\u00A0/disc\x1b[2mord-loop-engine:issue-loop\x1b[0m");
+	const colored = ghostScreen("\x1b[31m❯\u00A0\x1b[2m候補\x1b[0m");
+	for (const [h, detail] of [
+		[wakeSetup({ logAge: 1000 }), "transcript-recent"],
+		[wakeSetup({ panes: [plainScreen(real)], styled: [real] }), "input"],
+		[wakeSetup({ panes: [plainScreen(colored)], styled: [colored] }), "input"],
+		[wakeSetup({ panes: ["作業\nesc to interrupt\n❯ 書きかけ"] }), "busy"],
+	] as const) {
+		const c = codexRequest();
+		h.sup.requestCodexWake("w", c.request);
+		await h.sup.wakeTarget("w");
+		assert.deepEqual(h.keys(), [], detail);
+		assert.deepEqual(c.log, [`deferred:${detail}`]);
+	}
+});
+
+test("見送り通知: wake を付けない target は何も計測せず通知しない（従来どおり）", async () => {
+	const h = wakeSetup({ wake: false, panes: [GHOST_PLAIN], styled: [GHOST], status: "busy" });
+	h.sup.requestWake("w", "dispatch");
+	await h.sup.wakeTick();
+	h.state.mono = 30 * MIN;
+	await h.sup.tick();
+	assert.equal(h.notices.length, 0);
+	assert.deepEqual(h.keys(), []);
+});
+
+test("見送り通知: tick と wakeTick を重ねても、通知は 1 回で送信も 0", async () => {
+	const h = wakeSetup({ panes: [GHOST_PLAIN], styled: [GHOST], status: "busy" });
+	h.sup.requestWake("w", "dispatch");
+	await h.sup.wakeTick();
+	h.state.mono = 15 * MIN;
+	await Promise.all([h.sup.tick(), h.sup.wakeTick(), h.sup.wakeTarget("w")]);
+	assert.equal(h.notices.length, 1);
+	assert.deepEqual(h.keys(), []);
 });

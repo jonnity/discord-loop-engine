@@ -688,3 +688,28 @@ test("ghostOnlyPrompt: 行の窓は末尾 \\n の空要素込みで末尾 15 行
 	const styled = `${"履歴\n".repeat(20)}${at(2)}`;
 	assert.equal(ghostOnlyPrompt(styled, plainOf(styled).replace(/\n$/, "")), false, "片側だけ末尾改行なし");
 });
+
+// --- 内訳の分類は従来の boolean API と一致する（#122） --------------------------------------
+test("classifyPrompt: ghost のときだけ ghostOnlyPrompt が真。real・unknown は偽", async () => {
+	const { classifyPrompt, ghostOnlyPrompt } = await import("../src/refresh-prompt.ts");
+	const rule = `\x1b[38;5;244m${"─".repeat(40)}`;
+	const screen = (row: string) => `${["履歴", rule, row, rule, "  ? for shortcuts"].join("\n")}\n`;
+	// biome-ignore lint/suspicious/noControlCharactersInRegex: SGR を除くのに ESC が要る
+	const plain = (s: string) => s.replace(/\x1b\[[\d;]*m/g, "");
+	const cases: [string, "ghost" | "real" | "unknown"][] = [
+		[screen("\x1b[39m❯\u00A0\x1b[2m/discord-loop-engine:issue-loop\x1b[0m"), "ghost"],
+		[screen("\x1b[39m❯\u00A0書きかけ"), "real"],
+		[screen("\x1b[39m❯\u00A0/disc\x1b[2mord-loop\x1b[0m"), "real"],
+		[screen("\x1b[31m❯\u00A0\x1b[2mcolored\x1b[0m"), "real"],
+		[screen("\x1b[39m❯\u00A0"), "unknown"],
+		[screen("\x1b[39m❯\u00A0\x1b[2m候補\x07\x1b[0m"), "unknown"],
+	];
+	for (const [styled, expected] of cases) {
+		assert.equal(classifyPrompt(styled, plain(styled)), expected, JSON.stringify(styled));
+		assert.equal(ghostOnlyPrompt(styled, plain(styled)), expected === "ghost");
+	}
+	// plain と属性付きの入力行が食い違えば照合不能
+	const a = screen("\x1b[39m❯\u00A0\x1b[2m候補\x1b[0m");
+	assert.equal(classifyPrompt(a, plain(screen("\x1b[39m❯\u00A0別の文"))), "unknown");
+	assert.equal(classifyPrompt(`${a}${"x".repeat(70000)}`, plain(a)), "unknown");
+});

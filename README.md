@@ -114,7 +114,7 @@ tmux attach -t dle        # Ctrl-b w でウィンドウ一覧 → dle-concierge 
 
 - 「Is this a project you created or one you trust?」→ **Yes, I trust this folder**
 - MCP サーバーの承認が出たら → 使う、を選ぶ
-- 「Loading development channels」の警告には engine が自動で答えます
+- 「Loading development channels」の警告には engine が自動で答えます（既知の文言で、対象の窓が 1 pane で入力できる状態のときだけ、照合した pane に Enter を 1 回送る。文言が想定外ならキーを送らず、画面の先頭を添えて Discord に知らせます）
 
 `Ctrl-b d` で tmux から抜けても動き続けます。Discord に窓口から「窓口を起動しました」と届けば準備完了です。
 
@@ -1208,6 +1208,17 @@ engine は 30 秒ごとに、起床が有効な harness worker の worktreeRoot 
 - 窓が消えて `.exit` も無く `.id` だけが残る状態は起こさない。15 分続けば「窓消失・終了値なし」として info で知らせる
 - 長く着手されない `harness:queued` の Issue も、15 分たっても残っていれば見送り理由を添えて窓口へ 1 回知らせる（engine の再起動で計り直す）
 - `worker.wake.enabled: false` の worker は対象外で、この巡回は何も読まず何も書かない
+
+#### 起床の見送りが続いたときの通知
+
+起床の要求が見送られ続けて 15 分たつと、engine は既定の Discord チャンネルへ 1 通知らせる。内容は見送りの原因
+（`screen-changing`・`input`・`session-busy` など）と、入力欄の状態（候補だけの `ghost`・実入力を保護している `real`・空・取得不能）、
+入力欄の先頭 40 文字。以後は状態か先頭が変わったとき、または前回から 60 分たったときだけ再通知する。
+
+- 先頭は改行・制御文字を空白にし、トークンらしい長い英数字列・認証値・URL の秘密部分を `[伏字]` にする。短い秘密や個人情報までは検出できない
+- 抜粋は Discord にだけ送り、journal・状態ファイル・窓口への info には残さない。journal には種別と投稿の成否だけを残す
+- 計測はメモリだけで、engine の再起動で計り直す。投稿に失敗しても再投稿しない
+- 既存の Codex の滞留・確認不能の info は従来どおり別に届く
 
 入力欄の淡色プレースホルダーの扱い（入力として数えない判定）は engine の起動時に読み込まれる。
 更新後は engine を再起動しないと、入力欄が原因で起こせない状態は直らない。

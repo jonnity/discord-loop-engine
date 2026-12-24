@@ -17,6 +17,7 @@ import { forcePressure, pressure, type RefreshDecision, type RefreshPressure, ty
 
 import {
 	capturePlaceholderEvidence,
+	classifyPrompt,
 	createPlaceholderRendererVerifier,
 	strictEmptyPrompt as emptyPrompt,
 	ghostOnlyPrompt,
@@ -29,7 +30,18 @@ import {
 	stillPlaceholderPane,
 } from "./refresh-prompt.ts";
 
+import {
+	channelHead,
+	classifyDevChannelScreen,
+	DEFER_NOTICE_AFTER_MS,
+	deferNoticeDue,
+	type PromptView,
+	type ScreenNotice,
+	safeHead,
+} from "./wake-diagnostics.ts";
 import { withinDirectory } from "./worktrees.ts";
+
+export type { PromptView, ScreenNotice } from "./wake-diagnostics.ts";
 
 const RESTART_WINDOW_MS = 10 * 60_000;
 const MAX_RESTARTS = 3;
@@ -65,7 +77,19 @@ interface WakeState {
 	sending: boolean;
 	enterOnly: boolean;
 	unknownNotified: boolean;
+	/** 見送りが続いている間の計測（メモリのみ。通知の判断にだけ使い、送信の許可には使わない） */
+	defer: DeferRun | null;
 }
+
+/** 見送りの継続。sinceMs は monotonicNow の値。lastView は表示専用で、画面の抜粋を含むので journal に書かない */
+type DeferRun = {
+	sinceMs: number;
+	lastDetail: WakeDetail;
+	lastView: PromptView;
+	lastNotice: { atMs: number; view: PromptView } | null;
+	/** Codex は試行ごとに送信枠を外すので、要求がまだ有効かを見るための関数だけ持つ（要求は再登録しない） */
+	codexCurrent?: () => boolean;
+};
 
 export type WakeDetail =
 	| "busy"
@@ -77,7 +101,12 @@ export type WakeDetail =
 	| "send-error"
 	| "in-flight"
 	| "input"
-	| "permission";
+	| "permission"
+	| "capture-failed"
+	| "screen-changing"
+	| "session-busy"
+	| "cwd-mismatch"
+	| "transcript-recent";
 export type WakeSend = {
 	project: string;
 	causes: string[];
@@ -142,28 +171,28 @@ export function wakeReadiness(input: {
 	typed?: string;
 	/** 属性付き capture（入力欄に文字があるときだけ撮る）。淡色の候補だけなら空欄と同じ扱い */
 	styled?: string | null;
-}): { ready: boolean; why: string } {
-	const no = (why: string) => ({ ready: false, why });
-	if (!input.panes) return no("画面を取得できない");
+}): { ready: boolean; why: string; detail?: WakeDetail } {
+	const no = (why: string, detail?: WakeDetail) => ({ ready: false, why, detail });
+	if (!input.panes) return no("画面を取得できない", "capture-failed");
 	const [a, b] = input.panes;
-	if (a !== b) return no("画面が動いている");
-	if (b.includes(WORKING_MARK)) return no("作業中");
-	if ([...PERMISSION_PROMPTS, DEV_CHANNEL_PROMPT].some((p) => b.includes(p))) return no("確認画面");
+	if (a !== b) return no("画面が動いている", "screen-changing");
+	if (b.includes(WORKING_MARK)) return no("作業中", "busy");
+	if ([...PERMISSION_PROMPTS, DEV_CHANNEL_PROMPT].some((p) => b.includes(p))) return no("確認画面", "permission");
 	if (
 		input.typed === undefined
 			? !(emptyPrompt(b) || (input.styled ? ghostOnlyPrompt(input.styled, b) : false))
 			: inputText(b) !== input.typed
 	)
-		return no("入力欄が空でない");
-	if (!input.session) return no("unknown: セッションを読めない");
-	if (input.session.status !== "idle") return no("status が idle でない");
-	if (path.resolve(input.session.cwd) !== path.resolve(input.cwd)) return no("cwd が違う");
-	if (!input.transcript) return no("unknown: 会話ログを読めない");
+		return no("入力欄が空でない", "input");
+	if (!input.session) return no("unknown: セッションを読めない", "unknown");
+	if (input.session.status !== "idle") return no("status が idle でない", "session-busy");
+	if (path.resolve(input.session.cwd) !== path.resolve(input.cwd)) return no("cwd が違う", "cwd-mismatch");
+	if (!input.transcript) return no("unknown: 会話ログを読めない", "unknown");
 	if (
 		input.now - input.transcript.mtimeMs < input.quietMs ||
 		input.now - input.transcript.subagentMtimeMs < input.quietMs
 	)
-		return no("直前まで動いていた");
+		return no("直前まで動いていた", "transcript-recent");
 	return { ready: true, why: "" };
 }
 
@@ -270,6 +299,12 @@ interface SlotState {
 	gaveUp: boolean;
 	needsPrompt: boolean;
 	devPromptAnswered: boolean;
+	/** 開発用 channel の確認に Enter を送っている間（同期的に立てて二重送信を防ぐ） */
+	devSending: boolean;
+	/** 開発用 channel の確認で人へ知らせた種別（待機ごと。起動し直し・接続で空に戻す） */
+	devWarned: Set<"unexpected" | "send-error" | "timeout">;
+	/** 起動時刻が無い（engine 再起動後に引き継いだ）窓で、最初に未接続を見た時刻 */
+	offlineSince: number | null;
 	stuckTicks: number;
 	stuckNotified: boolean;
 	lastRefreshAt: number | null;
@@ -379,6 +414,10 @@ export interface SupervisorOptions {
 	promptDelayMs?: number;
 	/** 起こしを見送った・確かめられなかったときに呼ぶ（journal 用） */
 	onWakeSkipped?: (name: string, reason: string) => void;
+	/** 見送りが続いたとき・開発用 channel の確認に自動で答えられないときに、画面の抜粋付きで人へ知らせる。抜粋は記録に残さない */
+	onScreenNotice?: (name: string, notice: ScreenNotice) => void;
+	/** 見送りの継続時間の計測用の単調時計（既定は performance.now）。ファイル時刻の比較に使う now とは別 */
+	monotonicNow?: () => number;
 	wakeProbeMs?: number;
 	wakeQuietMs?: number;
 	wakeMinIntervalMs?: number;
@@ -419,6 +458,8 @@ export class Supervisor {
 	private startupErrors = new Map<string, string>();
 	private ticking = false;
 	private waking = false;
+	/** 停止を始めたら以後は確認画面へ Enter を送らない */
+	private stopping = false;
 	/** 現在の上限エピソードで通知済みか。全員が解除されたら戻す */
 	private limitNotified = false;
 	/** 現在の上限エピソードであきらめ通知を出したか。limitNotified と同じ所で戻す */
@@ -442,6 +483,8 @@ export class Supervisor {
 			now: Date.now,
 			promptDelayMs: 5000,
 			onWakeSkipped: () => {},
+			onScreenNotice: () => {},
+			monotonicNow: () => performance.now(),
 			wakeProbeMs: 1500,
 			wakeQuietMs: 10_000,
 			wakeMinIntervalMs: 60_000,
@@ -490,6 +533,9 @@ export class Supervisor {
 				gaveUp: false,
 				needsPrompt: false,
 				devPromptAnswered: false,
+				devSending: false,
+				devWarned: new Set(),
+				offlineSince: null,
 				stuckTicks: 0,
 				stuckNotified: false,
 				lastRefreshAt: null,
@@ -504,6 +550,7 @@ export class Supervisor {
 					sending: false,
 					enterOnly: false,
 					unknownNotified: false,
+					defer: null,
 				},
 				promptPending: false,
 				limited: false,
@@ -567,8 +614,15 @@ export class Supervisor {
 			else if (!exists) this.diagnoseExcluded(t, "window-missing");
 			// 窓が無い・channel が切れたなら、上限表示は残っていても「上限中」とは扱わない
 			if (!(this.o.isLive(t.name) && exists)) this.clearLimit(s);
+			// offline・窓なしで maybeWake に入らない tick でも、続いている見送りの通知を取りこぼさない
+			if (t.wake) {
+				this.dropDeferIfDead(s.wake);
+				this.evalDefer(t.name, s.wake);
+			}
 			if (this.o.isLive(t.name)) {
 				s.waitingNotified = false;
+				s.offlineSince = null;
+				s.devWarned.clear();
 				if (exists) {
 					await this.checkStuck(t.name, s);
 					await this.checkLimit(t, s);
@@ -578,22 +632,20 @@ export class Supervisor {
 				continue;
 			}
 			if (exists) {
-				if (!s.devPromptAnswered) {
-					const pane = await this.o.tmux(["capture-pane", "-p", "-t", this.target(t.name)]);
-					if (pane.ok && pane.stdout.includes(DEV_CHANNEL_PROMPT)) {
-						await this.o.tmux(["send-keys", "-t", this.target(t.name), "Enter"]);
-						s.devPromptAnswered = true;
-						this.o.log(`supervisor: ${t.name} の開発用 channel の確認に答えました`);
-						continue;
-					}
+				s.offlineSince ??= this.o.now();
+				if (!s.devPromptAnswered && !s.devSending && !s.devWarned.has("unexpected")) {
+					if (await this.answerDevChannel(t, s)) continue;
 				}
-				// ウィンドウはあるのに channel が繋がってこない（フォルダの信頼・MCP の承認・ログイン待ちなど）
-				if (s.spawnedAt !== null && this.o.now() - s.spawnedAt > REGISTER_TIMEOUT_MS && !s.waitingNotified) {
+				// ウィンドウはあるのに channel が繋がってこない（フォルダの信頼・MCP の承認・ログイン待ちなど）。
+				// engine 再起動後に引き継いだ窓は起動時刻が無いので、最初に未接続を見た時刻から数える
+				const since = s.spawnedAt ?? s.offlineSince;
+				if (this.o.now() - since > REGISTER_TIMEOUT_MS && !s.waitingNotified && !s.devWarned.has("unexpected")) {
 					s.waitingNotified = true;
-					this.o.notify(
-						t.name,
-						`⚠️ セッションを起動しましたが engine に繋がっていません。\`tmux attach -t ${this.sessionOf(t)}\` で \`${windowName(t.name)}\` を開き、表示されている確認に答えてください。`,
-					);
+					if (!s.devWarned.has("send-error"))
+						this.o.notify(
+							t.name,
+							`⚠️ セッションを起動しましたが engine に繋がっていません。\`tmux attach -t ${this.sessionOf(t)}\` で \`${windowName(t.name)}\` を開き、表示されている確認に答えてください。`,
+						);
 				}
 				continue;
 			}
@@ -612,6 +664,80 @@ export class Supervisor {
 			if (wins === null) bySession.set(this.sessionOf(t), [windowName(t.name)]);
 		}
 		this.finishLimitTick(targets);
+	}
+
+	/**
+	 * 開発用 channel の確認に答える。画面が既知の形で、窓名ではなく照合した pane ID に Enter を 1 回だけ送る。
+	 * 想定外の文言ならキーを送らず、先頭を添えて人に知らせる。無関係な画面・取得失敗は何もしない（true を返すのは送ったときだけ）。
+	 */
+	private async answerDevChannel(t: SessionTarget, s: SlotState): Promise<boolean> {
+		const pane = await this.devPane(t);
+		if (!pane) return false;
+		const screen = await this.o.tmux(["capture-pane", "-p", "-t", pane], { timeoutMs: 2000, maxBuffer: 65536 });
+		if (!screen.ok) return false;
+		const kind = classifyDevChannelScreen(screen.stdout);
+		if (kind === "other") return false;
+		if (kind === "unexpected") {
+			if (!s.devWarned.has("unexpected")) {
+				s.devWarned.add("unexpected");
+				this.emitChannelNotice(t.name, { kind: "channel", reason: "unexpected", head: channelHead(screen.stdout) });
+			}
+			return false;
+		}
+		// 送る直前に同じ pane を撮り直し、同じ既知の確認のままかを確かめる。以後 Enter までは await を挟まない
+		const again = await this.o.tmux(["capture-pane", "-p", "-t", pane], { timeoutMs: 2000, maxBuffer: 65536 });
+		if (!again.ok || classifyDevChannelScreen(again.stdout) !== "known") return false;
+		if (
+			this.stopping ||
+			this.o.isLive(t.name) ||
+			s.devPromptAnswered ||
+			s.devSending ||
+			!this.o.targets().some((x) => x.name === t.name && x.cwd === t.cwd && this.sessionOf(x) === this.sessionOf(t))
+		)
+			return false;
+		s.devSending = true;
+		try {
+			const sent = await this.o.tmux(["send-keys", "-t", pane, "Enter"], { timeoutMs: 2000 });
+			if (!sent.ok) {
+				s.devPromptAnswered = true; // 失敗後に Enter を繰り返さない。人に任せる
+				if (!s.devWarned.has("send-error")) {
+					s.devWarned.add("send-error");
+					this.emitChannelNotice(t.name, { kind: "channel", reason: "send-error", head: channelHead(again.stdout) });
+				}
+				return false;
+			}
+			s.devPromptAnswered = true;
+			this.o.log(`supervisor: ${t.name} の開発用 channel の確認に答えました`);
+			return true;
+		} finally {
+			s.devSending = false;
+		}
+	}
+
+	/** 対象の窓の pane を ID で特定する。1 つで、生きていて、入力を受け付ける状態のときだけ */
+	private async devPane(t: SessionTarget): Promise<string | null> {
+		const r = await this.o.tmux(
+			[
+				"display-message",
+				"-p",
+				"-t",
+				this.target(t.name),
+				"#{pane_id}\t#{pane_dead}\t#{pane_in_mode}\t#{pane_input_off}\t#{pane_synchronized}\t#{window_panes}",
+			],
+			{ timeoutMs: 2000, maxBuffer: 4096 },
+		);
+		if (!r.ok) return null;
+		const f = r.stdout.trim().split("\t");
+		if (f.length !== 6 || !/^%\d+$/.test(f[0] ?? "")) return null;
+		return f.slice(1, 5).every((v) => v === "0") && f[5] === "1" ? (f[0] ?? null) : null;
+	}
+
+	private emitChannelNotice(name: string, notice: ScreenNotice) {
+		try {
+			this.o.onScreenNotice(name, notice);
+		} catch {
+			// 通知の失敗で監督を止めない
+		}
 	}
 
 	private clearLimit(s: SlotState) {
@@ -811,6 +937,8 @@ export class Supervisor {
 		s.spawnedAt = this.o.now();
 		s.waitingNotified = false;
 		s.devPromptAnswered = false;
+		s.devWarned.clear();
+		s.offlineSince = null;
 		s.needsPrompt = Boolean(t.initialPrompt);
 		this.o.log(`supervisor: ${t.name} を起動しました（tmux ${session}:${windowName(t.name)}）`);
 	}
@@ -829,6 +957,7 @@ export class Supervisor {
 		s.needsPrompt = false;
 		// 初期プロンプトが issue-loop そのものなので、溜まっている起こしは不要。待っている間に走る wakeTick を止めるため先に立てる
 		s.promptPending = true;
+		s.wake.defer = null;
 		s.wake.reasons.clear();
 		s.wake.since = null;
 		s.wake.enterOnly = false;
@@ -979,7 +1108,10 @@ export class Supervisor {
 			for (const event of queued) event.deferred?.(reason);
 		};
 		if (w.sending) return deferred("in-flight");
-		if (!w.reasons.size && !pending && !codex) return;
+		if (!w.reasons.size && !pending && !codex) {
+			this.dropDeferIfDead(w);
+			return;
+		}
 		// 上限中は limit の起こし以外では送らない（他の理由が再試行の回数を食わず、あきらめ後は何も送らない）。理由は積んだまま。
 		// 同期の早期 return で、sending を立てる前なので finally の解放には影響しない
 		if (
@@ -987,11 +1119,17 @@ export class Supervisor {
 			s.limited &&
 			!w.reasons.has(LIMIT_REASON) &&
 			(!w.enterOnly || !w.reasons.size)
-		)
-			return deferred("limit");
+		) {
+			deferred("limit");
+			await this.trackDefer(t, w, "limit", undefined, null, codex?.isCurrent);
+			return;
+		}
 		w.sending = true;
 		let detail: WakeDetail = "send-error";
 		let sent = false;
+		// 通知用の表示（入力欄の状態）の元。送信の許可には使わない
+		let viewPlain: string | null | undefined;
+		let viewStyled: string | null = null;
 		try {
 			const now = this.o.now();
 			// 最小間隔は成功した送信どうしだけに効かせる。失敗は lastSentAt を更新しないので再試行を止めない
@@ -1014,6 +1152,8 @@ export class Supervisor {
 			await this.o.wait(this.o.wakeProbeMs);
 			const second = await this.capture(t.name);
 			const styled = first !== null && first === second ? await this.ghostOnly(t.name, second) : null;
+			viewPlain = second;
+			viewStyled = styled;
 			const ghost = styled !== null && second !== null && ghostOnlyPrompt(styled, second);
 			// 候補が出ているだけなら前に打ったコマンドは残っていない。Enter だけではなく打ち直す
 			if (w.enterOnly && ghost) w.enterOnly = false;
@@ -1043,23 +1183,19 @@ export class Supervisor {
 				}
 			} else w.unknownNotified = false;
 			if (!verdict.ready) {
-				detail = "busy";
-				if (verdict.why.startsWith("unknown")) detail = "unknown";
-				else if (
-					[first, second].some(
-						(pane) => pane && [...PERMISSION_PROMPTS, DEV_CHANNEL_PROMPT].some((p) => pane.includes(p)),
-					)
-				)
-					detail = "permission";
-				else if (!ghost && [first, second].some((pane) => pane && inputText(pane) && inputText(pane) !== typed))
-					detail = "input";
+				detail = verdict.detail ?? "busy";
 				return;
 			}
 			// 判定と送信の間に人が入力・作業開始、または初期プロンプト・/clear が始まった場合に備えて撮り直す
 			const last = await this.capture(t.name);
 			const lastStyled = await this.ghostOnly(t.name, last);
+			viewPlain = last;
+			viewStyled = lastStyled;
 			if (!this.screenOk(last, typed, lastStyled)) {
-				detail = last === null ? "unknown" : "input";
+				if (last === null) detail = "capture-failed";
+				else if (last.includes(WORKING_MARK)) detail = "busy";
+				else if ([...PERMISSION_PROMPTS, DEV_CHANNEL_PROMPT].some((p) => last.includes(p))) detail = "permission";
+				else detail = "input";
 				return;
 			}
 			const periodic = this.currentPeriodic(t.name, w);
@@ -1136,7 +1272,93 @@ export class Supervisor {
 			await this.verifyWake(t);
 		} finally {
 			w.sending = false;
-			if (!sent) deferred(detail);
+			if (sent) w.defer = null;
+			else {
+				deferred(detail);
+				await this.trackDefer(t, w, detail, viewPlain, viewStyled, codex?.isCurrent);
+			}
+		}
+	}
+
+	/** 起こしの要求がまだ生きているか（通常理由・有効な周期票・有効な Codex 要求） */
+	private deferAlive(w: WakeState): boolean {
+		return (
+			w.reasons.size > 0 ||
+			(w.periodic?.isCurrent() ?? false) ||
+			(w.codex?.isCurrent() ?? false) ||
+			(w.defer?.codexCurrent?.() ?? false)
+		);
+	}
+
+	private dropDeferIfDead(w: WakeState) {
+		if (w.defer && !this.deferAlive(w)) w.defer = null;
+	}
+
+	/**
+	 * 入力欄の表示用の状態。ghost/real は属性付き capture が plain と照合できたときだけ。
+	 * capture を足すのは 15 分を過ぎた見送りだけ（それより前は通知しないので撮らない）
+	 */
+	private async viewFor(
+		name: string,
+		plain: string | null,
+		styled: string | null,
+		mayCapture: boolean,
+	): Promise<PromptView> {
+		const unknown: PromptView = { kind: "unknown", head: "" };
+		if (plain === null) return unknown;
+		const text = emptyPrompt(plain) ? "" : inputText(plain);
+		if (text === null) return unknown;
+		if (text === "") return { kind: "empty", head: "" };
+		const attributed = styled ?? (mayCapture ? await this.ghostOnly(name, plain) : null);
+		if (attributed === null) return unknown;
+		const kind = classifyPrompt(attributed, plain);
+		return kind === "unknown" ? unknown : { kind, head: safeHead(text) };
+	}
+
+	/** 見送りを記録し、続いていれば通知の要否を判断する。診断の失敗は起こしの結果に影響させない */
+	private async trackDefer(
+		t: SessionTarget,
+		w: WakeState,
+		detail: WakeDetail,
+		plain: string | null | undefined,
+		styled: string | null,
+		codexCurrent?: () => boolean,
+	) {
+		if (detail === "in-flight") return;
+		try {
+			const nowMs = this.o.monotonicNow();
+			w.defer ??= {
+				sinceMs: nowMs,
+				lastDetail: detail,
+				lastView: { kind: "unknown", head: "" },
+				lastNotice: null,
+			};
+			const run = w.defer;
+			run.lastDetail = detail;
+			if (codexCurrent) run.codexCurrent = codexCurrent;
+			if (plain !== undefined)
+				run.lastView = await this.viewFor(t.name, plain, styled, nowMs - run.sinceMs >= DEFER_NOTICE_AFTER_MS);
+			this.evalDefer(t.name, w);
+		} catch {
+			// 診断だけの失敗。起こしの再試行や間隔は変えない
+		}
+	}
+
+	private evalDefer(name: string, w: WakeState) {
+		const run = w.defer;
+		if (!run) return;
+		const nowMs = this.o.monotonicNow();
+		if (!deferNoticeDue({ nowMs, sinceMs: run.sinceMs, last: run.lastNotice, view: run.lastView })) return;
+		run.lastNotice = { atMs: nowMs, view: run.lastView };
+		try {
+			this.o.onScreenNotice(name, {
+				kind: "wake",
+				detail: run.lastDetail,
+				elapsedMinutes: Math.floor((nowMs - run.sinceMs) / 60000),
+				view: run.lastView,
+			});
+		} catch {
+			// 通知の失敗で監督を止めない（枠は消費済みなので毎 tick 再投稿もしない）
 		}
 	}
 
@@ -1732,6 +1954,7 @@ export class Supervisor {
 
 	/** shutdown 用。待機中の強制整理を止め、所有する tmux 読取子を終了させる */
 	cancelPhaseRefreshes() {
+		this.stopping = true;
 		this.phaseController.abort();
 		this.phaseController = new AbortController();
 	}
