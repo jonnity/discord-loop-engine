@@ -272,6 +272,7 @@ async function cmdStart() {
 		},
 		diagnosticTmux: tmuxRunner(2000),
 		onWakeSkipped: (n, reason) => ledger.journal(`[${n}] ${reason}`),
+		onScreenNotice: (n, notice) => engine?.screenNotice(n, notice),
 		limit: config.worker.limit,
 		onLimit: (entries) => engine?.limitNotice(entries),
 		onLimitGaveUp: (e) => engine?.limitGaveUpNotice(e),

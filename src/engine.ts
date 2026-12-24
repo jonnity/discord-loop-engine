@@ -68,6 +68,7 @@ import type {
 	PeriodicWake,
 	PhaseBoundary,
 	RefreshResult,
+	ScreenNotice,
 	Supervisor,
 	WakeDetail,
 	WakeSend,
@@ -87,6 +88,7 @@ import {
 } from "./task-reconcile.ts";
 import { readFacts, repoKey, validNumber } from "./task-reconcile-github.ts";
 import { validateToolArguments } from "./tool-validation.ts";
+import { formatScreenNotice } from "./wake-diagnostics.ts";
 import { type Cadence, classifyWork, periodicValidityMs, type ReadFailure, readWork, WorkClock } from "./work-wake.ts";
 import { resolveWorktreeRoot } from "./worktrees.ts";
 
@@ -897,6 +899,20 @@ export class Engine {
 	notifyOps(name: string, text: string) {
 		this.post(name, text).catch((e: Error) => this.log(`engine: 通知失敗 ${e.message}`));
 		this.ledger.journal(`[${name}] ${text}`);
+	}
+
+	/**
+	 * 画面の抜粋付きの通知。notifyOps と分け、抜粋は Discord にだけ送り journal には残さない。
+	 * 送信は待たない。結果（成否だけ）を定型で記録し、失敗しても再投稿しない。
+	 */
+	screenNotice(name: string, notice: ScreenNotice) {
+		const label = name === "concierge" ? "窓口" : name;
+		const kind =
+			notice.kind === "wake" ? `wake ${notice.detail} ${notice.elapsedMinutes}分` : `channel ${notice.reason}`;
+		this.post(label, formatScreenNotice(label, notice), { heading: { icon: "🔔", label: "お知らせ" } }).then(
+			(id) => this.ledger.journal(`[${label}] 画面付き通知（${kind}）: ${id ? "投稿済み" : "結果不明"}`),
+			() => this.ledger.journal(`[${label}] 画面付き通知（${kind}）: 投稿失敗`),
+		);
 	}
 
 	/** 上限エピソードの開始時に1通だけ窓口へ。A-番号は付けない（台帳の attention を増やさない） */

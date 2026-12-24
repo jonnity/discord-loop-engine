@@ -160,10 +160,19 @@ function styledLines(raw: string, strict = false): Cell[][] | null {
  * 行の窓は経路側の inputText と同じく、末尾 \n が作る空要素を落とさずに末尾 15 行を数える（落とすと経路側と判定が食い違う）。
  */
 export function ghostOnlyPrompt(styled: string, plain: string): boolean {
-	if (Buffer.byteLength(styled) > 65536) return false;
-	if (strictEmptyPrompt(plain)) return false;
+	return classifyPrompt(styled, plain) === "ghost";
+}
+
+/**
+ * 入力欄の内訳。ghost は ghostOnlyPrompt と同じ条件（dim のみ）。real は属性付きの入力行が plain と一致したうえで
+ * dim 以外の文字・色・属性がある場合で、人が打った証明ではなく「保護する入力」の意味。照合できなければ unknown。
+ * 通知の表示専用に内訳を返す。送信の許可は ghost だけが使う。
+ */
+export function classifyPrompt(styled: string, plain: string): "ghost" | "real" | "unknown" {
+	if (Buffer.byteLength(styled) > 65536) return "unknown";
+	if (strictEmptyPrompt(plain)) return "unknown";
 	const cells = styledLines(styled);
-	if (!cells) return false;
+	if (!cells) return "unknown";
 	const window = cells.slice(-15);
 	const styledText = window.map((row) => row.map((cell) => cell.text).join(""));
 	const plainText = plain.split("\n").slice(-15);
@@ -175,15 +184,16 @@ export function ghostOnlyPrompt(styled: string, plain: string): boolean {
 		return (divider < 0 ? below : below.slice(0, divider)).every((line) => !line.trim()) ? index : null;
 	};
 	const index = locate(plainText);
-	if (index === null || locate(styledText) !== index) return false;
-	if ((styledText[index] ?? "").trimEnd() !== (plainText[index] ?? "").trimEnd()) return false;
+	if (index === null || locate(styledText) !== index) return "unknown";
+	if ((styledText[index] ?? "").trimEnd() !== (plainText[index] ?? "").trimEnd()) return "unknown";
 	const row = window[index] ?? [];
 	const mark = row.findIndex((cell) => cell.text === "❯");
-	if (mark < 0) return false;
+	if (mark < 0) return "unknown";
 	const body = row.slice(mark + 1).filter((cell) => cell.text.trim() !== "");
-	return (
-		body.length > 0 && body.every((cell) => cell.dim && cell.foreground.length === 0 && cell.attributes.length === 0)
-	);
+	if (body.length === 0) return "unknown";
+	return body.every((cell) => cell.dim && cell.foreground.length === 0 && cell.attributes.length === 0)
+		? "ghost"
+		: "real";
 }
 
 const CAPTURE_LIMIT = 65536;
