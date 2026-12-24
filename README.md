@@ -625,7 +625,7 @@ DR systemctl --user daemon-reload
 無効化できない場合は登録しないでください。
 
 runner の登録は 4 段階（1 展開・2 登録・3 基準値の保存・4 起動）です（runner ごと）。**各ブロックは単独で貼って動きます**（`H`・`N` を各ブロックの先頭で定義・検証し、前のブロックのシェル変数や関数に頼りません。別のシェルに貼っても `actions-runners//…` や空の `$H` にはなりません）。
-先頭の `N=` を runner 名に書き換えてから貼ります（例の `oogiri-doc-1`）。Rust を使う runner は、登録・基準値の保存後、起動前に「Rust の分離・導入・復旧」の rust-bootstrap を行います。新規登録では rust-before は不要です。起動後に rust-after で Listener の環境を照合します（変更前の容量記録がなければ、容量比較は省きます）。
+先頭の `N=` を runner 名に書き換えてから貼ります（例の `oogiri-doc-1`）。Rust を使う runner は、登録・基準値の保存後、起動前に「Rust の分離・導入・復旧」の rust-bootstrap を行います。新規登録では rust-before は不要です。新規登録では wrapper が `home` を作るので追加の手順は不要で、起動後に `home-after`（「pnpm の分離（runner ごとの HOME）」）で確認します。起動後に rust-after で Listener の環境を照合します（変更前の容量記録がなければ、容量比較は省きます）。
 
 **runner 名の制約**: `^[a-z0-9][a-z0-9-]*$`（小文字英数字で始まり、あとは小文字英数字とハイフンだけ）。
 **ディレクトリ名 1 個であり、`/home/…` のようなパスを入れてはいけません**（`actions-runners//home/…` というディレクトリができ、`dle runner status` に警告が出ます）。
@@ -762,15 +762,65 @@ git -C <リポジトリ> show <コミット>:templates/runner/runner-start.sh | 
 )
 ```
 
-- run.sh に渡る PATH は固定で `/usr/local/bin:/usr/bin:/bin:<home>/actions-runners/<名前>/.cargo/bin` です（`<home>` は `getent passwd` の結果。環境変数 `HOME` は使わない）。確認処理は `/usr/bin:/bin` のままで、広げるのは exec の直前だけです。`CARGO_HOME` と `RUSTUP_HOME` も同じ runner の場所から渡します。job や `.env` による上書きは防げないため、実効環境を確認します。job や `.env` の `PATH` 行は信用しません（`.env`・`.path` の改変は `dle runner status` が検知します）
+- run.sh に渡る PATH は固定で `/usr/local/bin:/usr/bin:/bin:<home>/actions-runners/<名前>/.cargo/bin` です（`<home>` は `getent passwd` の結果。環境変数 `HOME` は使わない）。確認処理は `/usr/bin:/bin` のままで、広げるのは exec の直前だけです。`CARGO_HOME` と `RUSTUP_HOME` も同じ runner の場所から渡し、`HOME` も `<home>/actions-runners/<名前>/home` にします（「pnpm の分離（runner ごとの HOME）」）。job や `.env` による上書きは防げないため、実効環境を確認します。job や `.env` の `PATH` 行は信用しません（`.env`・`.path` の改変は `dle runner status` が検知します）
 - 反映の確認は、入れ直して再起動した後に行います。Listener の 4 つの環境値は下の rust-after ブロックで、job 側は検証用の workflow で 4 つの環境値と `command -v pwsh rustup cargo rustc` を確かめます
 - 標準のサービスの経路（`bin/runsvc.sh`）は `.path` を読んで PATH を設定しますが、DLE の `runner-start.sh` は `run.sh` を直接 exec するのでその経路を通りません。`.path` を直したら内容を確認してから基準値を取り直します（下の「改変検知の範囲と基準値の取り直し」）
+
+#### pnpm の分離（runner ごとの HOME）
+
+**何が起きるか**: `pnpm/action-setup` は、入力 `dest`（既定 `~/setup-pnpm`）を毎回消して作り直し、`PNPM_HOME` と pnpm の store をその中に置きます。runner が同じ HOME で動くと、同時に走る job が互いの pnpm を消し合い、`ENOTEMPTY` や `pnpm: command not found`（127）で落ちます。`PNPM_HOME` は action が上書きするので、runner の環境に `PNPM_HOME` を入れても効きません。`dest` は HOME で決まるため、HOME を runner ごとに分けます。
+
+**何を変えるか**: `runner-start.sh` が exec の直前に `HOME=<home>/actions-runners/<名前>/home` を渡します（無ければ 0700 で作ります。シンボリックリンクやディレクトリ以外のときは終了コード 74 で起動しません。共有の HOME に戻して黙って起動することはしません）。ユニットと各 repo の workflow は変えません。`dir` が相対パスや `:` を含むときは `.cargo` と同じく何も注入せず、呼び出し元の HOME を引き継ぎます。
+
+**影響**: HOME 配下を使うものが runner ごとになります。`~/setup-pnpm`・`~/.cache`（Playwright のブラウザなど）・`~/.npm`・`~/.gitconfig`・`~/.local` です。初回は取り直しになり、容量が runner の数だけ増えます。旧共有の `<home>/setup-pnpm` などは自動では消しません（他で使っていないことを確認してから消します）。`.bashrc`・`.profile` の改変検知は、従来どおり `dle-runner` の本来のホームを見ます。同じ UID で動くため、runner 間のセキュリティ境界にはなりません。
+
+**適用の前に確認すること**（人が行います）:
+
+1. WSL interop が無効であること（`/proc/sys/fs/binfmt_misc/WSLInterop` が無いか、1 行目が `disabled`）。有効だと、再起動した runner が 72 で起動しません
+2. `dle runner status` の `⚠ 設定の改変の疑い` の内訳を確認済みであること
+3. 各 runner の `.env` に `HOME=` の行が無いこと（あると `.env` が勝ちます）
+4. 走行中の job が無いこと
+5. 配布済みの wrapper の `sha256sum /usr/local/libexec/dle/runner-start.sh` を控えること（戻すときに照合します）
+
+**適用**: 「PATH を変える変更の反映」と同じ形です。レビューしたコミットの `git show` から wrapper を入れ直し（上の 1 行）、ユニットは変えないので daemon-reload は不要です。runner を 1 つずつ上の再起動のブロックで再起動します。wrapper は全 runner 共通で事前準備も要らないため、段階的に再起動できます。ただし、再起動していない runner 同士は旧共有のまま競合しえます。再起動のたびに、次のブロックで Listener に届いた HOME を照合します（Rust の有無を問わず、単独で貼って動きます。環境の全文は表示・保存せず、HOME の行だけを見ます）。
+
+```bash
+# [dle-runner-block:home-after]
+(
+  set -euo pipefail
+  H=$(getent passwd dle-runner | cut -d: -f6)
+  [[ "$H" =~ ^/[A-Za-z0-9._/-]+$ ]] || exit 1
+  N=oogiri-doc-1
+  [[ "$N" =~ ^[a-z0-9][a-z0-9-]*$ ]] || exit 1
+  d="$H/actions-runners/$N"
+  test -d "$d"
+  sudo -H -u dle-runner test -d "$d/home"
+  if sudo -H -u dle-runner test -L "$d/home"; then echo 'home がシンボリックリンクです' >&2; exit 1; fi
+  PID=$(ps -eo pid=,args= | awk -v exe="$d/bin/Runner.Listener" '$2 == exe { print $1 }')
+  [[ "$PID" =~ ^[0-9]+$ ]] || { echo '対象の Listener を1件に特定してください' >&2; exit 1; }
+  got=$(sudo -H -u dle-runner cat "/proc/$PID/environ" | tr '\0' '\n' | grep -E '^HOME=')
+  printf '%s\n' "$got"
+  printf '%s\n' "$got" | grep -Fxq -- "HOME=$d/home"
+)
+```
+
+**job 側の確認**: 所有者が用意する検証用の workflow（一時ブランチ）で `echo "$HOME"`・`echo "$PNPM_HOME"`・`pnpm store path` を出し、`<home>/actions-runners/<名前>/home/setup-pnpm/node_modules/.bin` の下になっていることを確かめます。ユニットの表示は証拠にしません。少なくとも 2 つの runner（別の repo）で確認してください。
+
+**同時実行の確認**: `pnpm/action-setup` を使う self-hosted の CI を、少なくとも 3 つの repo で同時に起動します（同じ repo の複数 runner が同時に走る組合せも、可能なら含めます）。起動は所有者が行います（`gh run rerun` または `gh workflow run`）。各試行の前に、対象の runner が idle で Runner.Worker の残存プロセスが無いことを確認します。1 試行の合格条件は次のとおりです。
+
+- 全 job の `pnpm/action-setup` と `pnpm install` の step が成功し、ログに `ENOTEMPTY` も `pnpm: command not found` も無い
+- 各 job の `PNPM_HOME` が自分の runner の `.../actions-runners/<名前>/home/setup-pnpm/node_modules/.bin` である
+- 各 job の開始と終了の時刻が重なっている（同時に走った証拠）
+
+**3 試行連続**で合格したら完了です。途中で失敗したら連続数を 0 に戻します。各試行の run ID と、各 job の runner 名・開始と終了の時刻を記録します。pnpm と無関係な step の失敗は、別に記録します。
+
+**戻し方**: 下の `[dle-runner-rollback]` で、HOME を足す前のレビュー済みコミットの wrapper と、別に確定した期待 SHA-256 に戻し、上の再起動のブロックで再起動します。戻すと競合が再発します。`actions-runners/<名前>/home` は消しません（再適用で再利用され、「削除」の手順でも消えます）。上の rust-after の HOME の照合は、HOME が `actions-runners/<名前>/home` であることを期待するため、戻した後は使えません（`HOME="$H"` の版が要ります）。
 
 #### Rust の分離・導入・復旧
 
 旧共有ディレクトリへの symlink や hardlink によるコピーは使わず、runner ごとに新しい `.cargo` と `.rustup` を作ります。`credentials.toml`・`config.toml` は秘密を含み得るため、一括コピーしません。
 
-`HOME` は共有のまま、`CARGO_HOME`・`RUSTUP_HOME` をそれぞれ `actions-runners/<名前>/.cargo`・`.rustup` に分け、Rust の実行ファイルも runner ごとに置きます。`runner-start.sh` が exec の直前にこの 2 つの環境変数と `PATH` を渡し、`HOME` は systemd の値を引き継ぎます。同じ UID で動くため、runner 間のセキュリティ境界にはなりません。また、分離だけでは同じ runner 内の cache による rustup の削除は防げません。所有者が workflow の cache 設定を確認し、同じ runner の次の job まで検証してください。
+`HOME` も runner ごとに `actions-runners/<名前>/home` に分かれます（「pnpm の分離（runner ごとの HOME）」）。`CARGO_HOME`・`RUSTUP_HOME` をそれぞれ `actions-runners/<名前>/.cargo`・`.rustup` に分け、Rust の実行ファイルも runner ごとに置きます。`runner-start.sh` が exec の直前にこの 2 つの環境変数と `PATH`・`HOME` を渡します。rust-bootstrap は従来どおり `HOME="$H"` で導入します。同じ UID で動くため、runner 間のセキュリティ境界にはなりません。また、分離だけでは同じ runner 内の cache による rustup の削除は防げません。所有者が workflow の cache 設定を確認し、同じ runner の次の job まで検証してください。
 
 容量は Rust を使う runner の数・toolchain の版・component・target に応じて増えます。`dle runner status` が表示する容量は `_work` だけなので、Rust のディレクトリの使用量は `du`・`df` で別に確認します。
 
@@ -906,7 +956,7 @@ Worker が実行中、または UID の取得・Worker の確認に失敗した�
   [[ "$PID" =~ ^[0-9]+$ ]] || { echo '対象の Listener を1件に特定してください' >&2; exit 1; }
   sudo -H -u dle-runner cat "/proc/$PID/environ" | tr '\0' '\n' | \
     grep -E '^(HOME|PATH|CARGO_HOME|RUSTUP_HOME)=' > "$E/exec-env.after"
-  grep -Fxq -- "HOME=$H" "$E/exec-env.after"
+  grep -Fxq -- "HOME=$d/home" "$E/exec-env.after"
   grep -Fxq -- "CARGO_HOME=$d/.cargo" "$E/exec-env.after"
   grep -Fxq -- "RUSTUP_HOME=$d/.rustup" "$E/exec-env.after"
   grep -Fxq -- "PATH=/usr/local/bin:/usr/bin:/bin:$d/.cargo/bin" "$E/exec-env.after"
@@ -964,7 +1014,7 @@ unit を変えた場合も、レビューしたコミットの `git show` から
 #### 実機で確認していないこと
 
 この節の手順と仕組みのうち、次は **実機で確認していません**（テストで確かめたのは、スクリプト・コード・テンプレートの文字列の振る舞いだけです）:
-別ユーザーの systemd 操作（`sudo -H -u dle-runner env XDG_RUNTIME_DIR=…`）、`runner-start.sh` の 71 と `RestartPreventExitStatus=71` の挙動、オフライン・強制終了・自己更新の後の復帰、
+別ユーザーの systemd 操作（`sudo -H -u dle-runner env XDG_RUNTIME_DIR=…`）、`runner-start.sh` の 71 と `RestartPreventExitStatus=71` の挙動、Listener と job に `HOME=<…>/home` が届くこと（Runner.Worker が HOME を引き継ぐこと。`.env` による上書きの有無）、Runner.Listener（.NET）が HOME の変更後も自己更新を含めて動くこと、`pnpm/action-setup` の `~/setup-pnpm` が runner ごとの HOME の下に作られること、Playwright・npm・git など HOME 配下を使う処理が新しい HOME で動くこと、オフライン・強制終了・自己更新の後の復帰、
 `PrivateTmp`・`InaccessiblePaths` の動作、WSL interop が止まること（`/init <exe>` の直接実行を含む）と再起動後の持続、資源の上限、
 自己更新で基準値の対象が変わるか、`bin/runnerversion` の有無、**フックに `GITHUB_WORKSPACE`・`RUNNER_TEMP` の環境変数が渡ること**（ソースの読み取りでは渡る見込み）、
 **job から `pwsh`・`rustup` が見えること**（PATH の変更の実機での効果。Listener や `.path` が PATH を上書きしないか）。

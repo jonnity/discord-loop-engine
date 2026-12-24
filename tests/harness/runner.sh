@@ -89,6 +89,10 @@ check "runner-start: 環境変数 HOME を変えても run.sh の PATH は同じ
 mkprobe
 check "runner-start: 呼び出し側の PATH を差し替えても run.sh の PATH は固定で、.cargo/bin が最後" \
 	'(PATH="$R/pathfake:/tmp/evil:$PATH" FAKE_CODE=404 start path-probe >/dev/null); p=$(cat "$R/root/path-probe/path"); [ "$p" = "$EXP" ] && case $p in */.cargo/bin) true ;; *) false ;; esac'
+mkprobe
+printf '#!/bin/sh\nprintf %%s "$HOME" > "$(dirname "$0")/home-seen"\n' >"$R/root/path-probe/run.sh"
+check "runner-start: run.sh の HOME は <runner>/home（呼び出し元の HOME は使わない）" \
+	'[ "$(HOME=/nonexistent/fake FAKE_CODE=404 start path-probe)" = 0 ] && [ "$(cat "$R/root/path-probe/home-seen")" = "$R/root/path-probe/home" ]'
 check "runner-start: 確認処理の PATH は /usr/bin:/bin のまま（広げるのは exec の直前の 1 か所だけ）" \
 	'grep -q "^export PATH=/usr/bin:/bin$" "$START" && [ "$(grep -v "^[[:space:]]*#" "$START" | grep -c "\bPATH=")" = 2 ]'
 # HOME_DIR と ROOT の検査: getent の行だけ差し替えても、実際に値を組む ROOT が優先される

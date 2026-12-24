@@ -949,7 +949,18 @@ test("README: runner の手順ブロックは単独で構文が通り、H と N 
 	const blocks = runnerReadmeBlocks();
 	assert.deepEqual(
 		[...blocks.keys()],
-		["expand", "register", "baseline", "start", "restart", "rust-before", "rust-bootstrap", "rust-after", "remove"],
+		[
+			"expand",
+			"register",
+			"baseline",
+			"start",
+			"restart",
+			"home-after",
+			"rust-before",
+			"rust-bootstrap",
+			"rust-after",
+			"remove",
+		],
 	);
 	const dir = tmp();
 	try {
@@ -1028,7 +1039,7 @@ test("README: Rust の記録・導入・配布・環境照合・rollbackを安�
 	for (const part of [
 		'PID=$(ps -eo pid=,args= | awk -v exe="$d/bin/Runner.Listener"',
 		'cat "/proc/$PID/environ"',
-		'"HOME=$H"',
+		'"HOME=$d/home"',
 		'"CARGO_HOME=$d/.cargo"',
 		'"RUSTUP_HOME=$d/.rustup"',
 		'"PATH=/usr/local/bin:/usr/bin:/bin:$d/.cargo/bin"',
@@ -1110,7 +1121,7 @@ df() { echo '容量を測定してはいけない' >&2; return 99; }
 		const d = `${home}/actions-runners/oogiri-doc-1`;
 		const expected = {
 			TEST_HOME: home,
-			TEST_EXEC_HOME: home,
+			TEST_EXEC_HOME: `${d}/home`,
 			TEST_CARGO: `${d}/.cargo`,
 			TEST_RUSTUP: `${d}/.rustup`,
 			TEST_PATH: `/usr/local/bin:/usr/bin:/bin:${d}/.cargo/bin`,
@@ -1135,6 +1146,57 @@ df() { echo '容量を測定してはいけない' >&2; return 99; }
 	} finally {
 		fs.rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+test("README: home-after は Listener の HOME が <runner>/home のときだけ 0 で終わり、不一致・リンクは失敗する", () => {
+	const dir = tmp();
+	try {
+		const home = path.join(dir, "runner-home");
+		const body = runnerReadmeBlocks().get("home-after") ?? "";
+		const fake = `
+getent() { printf 'runner:x:1001:1001::%s:/bin/bash\\n' "$TEST_HOME"; }
+test() { if [ "$*" = "-d $TEST_HOME/actions-runners/oogiri-doc-1" ]; then return 0; else builtin test "$@"; fi; }
+ps() { printf '123 %s/actions-runners/oogiri-doc-1/bin/Runner.Listener run\\n' "$TEST_HOME"; }
+sudo() {
+  [[ "$1 $2 $3" = '-H -u dle-runner' ]] || return 99
+  shift 3
+  case "$1" in
+    test) [[ "$2" = -L ]] && return "$TEST_LINK_RC"; return 0 ;;
+    cat)
+      [[ "$2" = /proc/123/environ ]] || return 99
+      printf '%s\\0' "PATH=/x" "HOME=$TEST_EXEC_HOME"
+      ;;
+    *) return 99 ;;
+  esac
+}
+`;
+		const d = `${home}/actions-runners/oogiri-doc-1`;
+		const cases: [string, Record<string, string>, number][] = [
+			["一致", {}, 0],
+			["共有の HOME", { TEST_EXEC_HOME: home }, 1],
+			["別の値", { TEST_EXEC_HOME: "/wrong" }, 1],
+			["シンボリックリンク", { TEST_LINK_RC: "0" }, 1],
+		];
+		for (const [label, over, status] of cases) {
+			const r = spawnSync("bash", ["-s"], {
+				input: fake + body,
+				encoding: "utf8",
+				env: { PATH: "/usr/bin:/bin", TEST_HOME: home, TEST_EXEC_HOME: `${d}/home`, TEST_LINK_RC: "1", ...over },
+			});
+			assert.equal(r.status, status, `${label}: ${r.stderr}`);
+			assert.ok(!r.stdout.includes("PATH=/x"), `${label}: HOME 以外の環境を表示しない`);
+		}
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("README: pnpm の分離の節は時点依存の文言・.harness へのリンクを含まない", () => {
+	const doc =
+		read("README.md").split("#### pnpm の分離（runner ごとの HOME）")[1]?.split("#### Rust の分離・導入・復旧")[0] ??
+		"";
+	assert.ok(doc.length > 0);
+	assert.ok(!/\bA-\d|回答待ち|\.harness\//.test(doc));
 });
 
 test("README: rust-before の busy・確認失敗では E を作らず sudo も呼ばない", () => {
@@ -1190,6 +1252,8 @@ test("ユニット: ラッパー・再起動・停止・差し替え変数・サ
 	has("InaccessiblePaths=-/mnt/wslg");
 	has("WantedBy=default.target");
 	assert.ok(!lines.some((l) => /^Environment=.*(?:CARGO_HOME|RUSTUP_HOME)=/.test(l)));
+	// HOME は wrapper が渡す。unit に書くのは HOME 単独の行だけを禁じる（CARGO_HOME・RUSTUP_HOME は別の assert）
+	assert.ok(!lines.some((l) => /^Environment=(?:.*[ "])?HOME=/.test(l)));
 	for (const bad of [
 		"Restart=on-failure",
 		"KillMode=process",

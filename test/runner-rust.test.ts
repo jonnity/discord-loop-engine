@@ -10,7 +10,7 @@ import { test } from "node:test";
 const ROOT = path.join(import.meta.dirname, "..");
 const START = path.join(ROOT, "templates/runner/runner-start.sh");
 const BASE_PATH = "/usr/local/bin:/usr/bin:/bin";
-type RustProbe = { home: string; cargoHome: string | null; rustupHome: string | null; path: string };
+type RustProbe = { home: string; homedir: string; cargoHome: string | null; rustupHome: string | null; path: string };
 
 function fixture(rootName = "actions-runners") {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "runner-rust-"));
@@ -28,7 +28,7 @@ function fixture(rootName = "actions-runners") {
 		const d = path.join(runners, name);
 		fs.mkdirSync(d, { recursive: true });
 		fs.writeFileSync(path.join(d, ".runner"), '{"gitHubUrl":"https://github.com/example/private"}');
-		const script = `const e = process.env; require("node:fs").writeFileSync("probe.json", JSON.stringify({home:e.HOME, cargoHome:e.CARGO_HOME ?? null, rustupHome:e.RUSTUP_HOME ?? null, path:e.PATH}));`;
+		const script = `const e = process.env; require("node:fs").writeFileSync("probe.json", JSON.stringify({home:e.HOME, homedir:require("node:os").homedir(), cargoHome:e.CARGO_HOME ?? null, rustupHome:e.RUSTUP_HOME ?? null, path:e.PATH}));`;
 		fs.writeFileSync(path.join(d, "run.sh"), `#!/bin/sh\nexec '${process.execPath}' -e '${script}'\n`, {
 			mode: 0o755,
 		});
@@ -68,7 +68,8 @@ test("Rust 環境: 同じ HOME の2 runnerへ固有の絶対2 homeとbinを渡�
 			const r = fx.run(name);
 			assert.equal(r.status, 0, r.stderr);
 			assert.deepEqual(r.probe, {
-				home: fx.env.HOME,
+				home: `${d}/home`,
+				homedir: `${d}/home`,
 				cargoHome: `${d}/.cargo`,
 				rustupHome: `${d}/.rustup`,
 				path: `${BASE_PATH}:${d}/.cargo/bin`,
@@ -76,7 +77,7 @@ test("Rust 環境: 同じ HOME の2 runnerへ固有の絶対2 homeとbinを渡�
 			assert.equal(fs.readFileSync(fx.curlPath, "utf8"), "/usr/bin:/bin");
 		}
 		const r = fx.run("runner-a", { HOME: "/different/ambient-home" });
-		assert.equal(r.probe?.home, "/different/ambient-home");
+		assert.equal(r.probe?.home, `${fx.runners}/runner-a/home`);
 		assert.equal(r.probe?.cargoHome, `${fx.runners}/runner-a/.cargo`);
 		const script = path.join(fx.dir, "default-root.sh");
 		fs.writeFileSync(script, fs.readFileSync(START, "utf8").replace(/^HOME_DIR=.*$/m, `HOME_DIR='${fx.dir}'`));
@@ -84,7 +85,7 @@ test("Rust 環境: 同じ HOME の2 runnerへ固有の絶対2 homeとbinを渡�
 		assert.equal(fromHome.status, 0, fromHome.stderr);
 		assert.equal(fromHome.probe?.cargoHome, `${fx.dir}/actions-runners/runner-a/.cargo`);
 		assert.equal(fromHome.probe?.rustupHome, `${fx.dir}/actions-runners/runner-a/.rustup`);
-		assert.equal(fromHome.probe?.home, fx.env.HOME);
+		assert.equal(fromHome.probe?.home, `${fx.dir}/actions-runners/runner-a/home`);
 		assert.equal(fx.run("runner-a", { DLE_RUNNERS_ROOT: "relative/not-present" }).status, 71);
 	} finally {
 		fx.close();
@@ -101,7 +102,8 @@ test("Rust 環境: HOME_DIR が不正でも差し替え ROOT が有効なら、�
 				const r = fx.run("runner-a", ambient ? {} : { CARGO_HOME: undefined, RUSTUP_HOME: undefined }, script);
 				assert.equal(r.status, 0, r.stderr);
 				assert.deepEqual(r.probe, {
-					home: fx.env.HOME,
+					home: `${fx.runners}/runner-a/home`,
+					homedir: `${fx.runners}/runner-a/home`,
 					cargoHome: `${fx.runners}/runner-a/.cargo`,
 					rustupHome: `${fx.runners}/runner-a/.rustup`,
 					path: `${BASE_PATH}:${fx.runners}/runner-a/.cargo/bin`,
@@ -121,10 +123,12 @@ test("Rust 環境: ROOT にコロンがある場合は2 homeを注入せず、PA
 			assert.equal(r.status, 0, r.stderr);
 			assert.deepEqual(r.probe, {
 				home: fx.env.HOME,
+				homedir: fx.env.HOME,
 				cargoHome: ambient ? "/untrusted/cargo" : null,
 				rustupHome: ambient ? "/untrusted/rustup" : null,
 				path: BASE_PATH,
 			});
+			assert.equal(fs.existsSync(path.join(fx.runners, "runner-a/home")), false);
 		}
 	} finally {
 		fx.close();
@@ -135,6 +139,7 @@ test("Rust 環境: 起動禁止・判定失敗ではexecせず、既存の終了
 	const fx = fixture();
 	try {
 		assert.equal(fx.run("runner-a").status, 0);
+		fs.rmSync(path.join(fx.runners, "runner-a/home"), { recursive: true });
 		for (const [extra, expected] of [
 			[{ HTTP_CODE: "200" }, 71],
 			[{ HTTP_CODE: "403" }, 75],
@@ -145,14 +150,73 @@ test("Rust 環境: 起動禁止・判定失敗ではexecせず、既存の終了
 			const r = fx.run("runner-a", extra);
 			assert.equal(r.status, expected, r.stderr);
 			assert.equal(r.probe, null);
+			assert.equal(fs.existsSync(path.join(fx.runners, "runner-a/home")), false);
 		}
 		fs.writeFileSync(fx.interop, "enabled\n");
 		assert.equal(fx.run("runner-a").status, 72);
 		assert.equal(fs.existsSync(fx.curlPath), false);
+		assert.equal(fs.existsSync(path.join(fx.runners, "runner-a/home")), false);
 		assert.equal(fx.run("A").status, 71);
 		const script = path.join(fx.dir, "empty-home.sh");
 		fs.writeFileSync(script, fs.readFileSync(START, "utf8").replace(/^HOME_DIR=.*$/m, "HOME_DIR=''"));
 		assert.equal(fx.run("runner-a", {}, script).status, 74);
+		assert.equal(fs.existsSync(path.join(fx.runners, "runner-a/home")), false);
+	} finally {
+		fx.close();
+	}
+});
+
+test("HOME: 同じ HOME の 2 runner に別々の <runner>/home を渡し、~/setup-pnpm の展開先が別になる", () => {
+	const fx = fixture();
+	try {
+		const dests: string[] = [];
+		for (const name of ["runner-a", "runner-b"]) {
+			const home = path.join(fx.runners, name, "home");
+			const r = fx.run(name);
+			assert.equal(r.status, 0, r.stderr);
+			assert.equal(r.probe?.home, home);
+			assert.equal(r.probe?.homedir, home);
+			const st = fs.lstatSync(home);
+			assert.equal(st.isDirectory(), true);
+			assert.equal(st.mode & 0o777, 0o700);
+			dests.push(path.join(r.probe?.homedir ?? "", "setup-pnpm"));
+		}
+		assert.notEqual(dests[0], dests[1]);
+	} finally {
+		fx.close();
+	}
+});
+
+test("HOME: 既存の <runner>/home を再利用し、中身を消さない", () => {
+	const fx = fixture();
+	try {
+		const home = path.join(fx.runners, "runner-a", "home");
+		fs.mkdirSync(home);
+		fs.writeFileSync(path.join(home, "keep"), "marker");
+		const r = fx.run("runner-a");
+		assert.equal(r.status, 0, r.stderr);
+		assert.equal(r.probe?.home, home);
+		assert.equal(fs.readFileSync(path.join(home, "keep"), "utf8"), "marker");
+	} finally {
+		fx.close();
+	}
+});
+
+test("HOME: <runner>/home がシンボリックリンク・通常ファイルなら exec せず 74、リンク先は作られない", () => {
+	const fx = fixture();
+	try {
+		const home = path.join(fx.runners, "runner-a", "home");
+		const target = path.join(fx.dir, "link-target");
+		fs.symlinkSync(target, home);
+		const link = fx.run("runner-a");
+		assert.equal(link.status, 74, link.stderr);
+		assert.equal(link.probe, null);
+		assert.equal(fs.existsSync(target), false);
+		fs.rmSync(home);
+		fs.writeFileSync(home, "file");
+		const file = fx.run("runner-a");
+		assert.equal(file.status, 74, file.stderr);
+		assert.equal(file.probe, null);
 	} finally {
 		fx.close();
 	}
