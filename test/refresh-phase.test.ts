@@ -1151,22 +1151,24 @@ test("T6: 窓口は強制しない（concierge の refresh に強制の閾値は
 
 // --- T9: 実の channel・CLI・socket で通す ---------------------------------------------------------
 
-test("T9: 実 socket で protocol 4 だけが繋がり、refresh_checkpoint は worker のツール一覧にだけ出る", async () => {
+test("T9: 実 socket で protocol 5 だけが繋がり、refresh_checkpoint は worker のツール一覧にだけ出る", async () => {
 	const c = await start();
 	try {
-		assert.equal(PROTOCOL_VERSION, 4);
-		const old = net.connect(path.join(c.home, "engine.sock"));
-		const got: Record<string, unknown>[] = [];
-		old.on(
-			"data",
-			lineReader<Record<string, unknown>>((m) => got.push(m)),
-		);
-		await new Promise<void>((r) => old.once("connect", () => r()));
-		old.write(`${JSON.stringify({ type: "hello", protocol: 3, role: "cli", pid: 1, cwd: "/" })}\n`);
-		await until(() => got.length > 0);
-		assert.equal(got[0]?.type, "error");
-		assert.match(String(got[0]?.message), /バージョンが合いません/);
-		old.destroy();
+		assert.equal(PROTOCOL_VERSION, 5);
+		for (const protocol of [3, 4]) {
+			const old = net.connect(path.join(c.home, "engine.sock"));
+			const got: Record<string, unknown>[] = [];
+			old.on(
+				"data",
+				lineReader<Record<string, unknown>>((m) => got.push(m)),
+			);
+			await new Promise<void>((r) => old.once("connect", () => r()));
+			old.write(`${JSON.stringify({ type: "hello", protocol, role: "cli", pid: 1, cwd: "/" })}\n`);
+			await until(() => got.length > 0);
+			assert.equal(got[0]?.type, "error");
+			assert.match(String(got[0]?.message), /バージョンが合いません/);
+			old.destroy();
+		}
 	} finally {
 		await c.close();
 	}
@@ -1455,6 +1457,24 @@ test("T3/§4.3.5: 送信直前に handoff を取り直し、arm 後に書き換�
 		assert.equal((await checkpoint(c, args)).accepted, true);
 		await until(() => lastReason(c) === "checkpoint-invalid");
 		assert.equal(c.sim.sends.includes("/clear"), false);
+	} finally {
+		await c.close();
+	}
+});
+
+test("T2 遷移対象外の pending でも空の next を残す checkpoint は全件の保存前に拒否する", async () => {
+	const c = await start();
+	try {
+		c.engine.ledger.updateTask(c.inbox.id, { postMerge: "pending" });
+		const b = await ticketed(c),
+			before = nexts(c);
+		assert.deepEqual(await checkpoint(c, checkpointArgs(c, b)), {
+			accepted: false,
+			reason: "next-text-invalid",
+			task_id: c.inbox.id,
+			rule: "empty",
+		});
+		assert.deepEqual(nexts(c), before);
 	} finally {
 		await c.close();
 	}

@@ -846,6 +846,12 @@ REAL 3回より優先する。失敗しているチェック・実ログの根�
 
 ### 5-4. 承認依頼（必ず harness-phase で）
 
+engine 利用時は要件確認で洗い出したマージ後の残作業を、承認依頼の前に再確認する。
+タグ・ビルド・公開・サーバー反映などがあれば同じタスクに
+`report({task_id, pr, postMerge:"pending", next:"担当・作業場所・残作業・次の確認"})` を保存する。
+GitHub Release を予定するときだけ正確な `releaseTag` を加える。`task_get` で ID、PR、残作業を読み返す。
+登録・照合に失敗したら承認手順を進めず窓口へ返す。単体運用の手順は変えない。
+
 承認依頼直前と merge 呼出直前は「実 diff の分類と軽い経路」の分類を PR 番号付きで実行し、記録と照合する。
 分類取得失敗なら呼ばず、変更時は旧レビューを失効し再レビュー/全 gate/CI/新依頼/新 OK を揃える。
 
@@ -920,6 +926,12 @@ attention 属性のない旧 gate は全承認経路で再依頼が必要。依�
 チャットで伝える場合も依頼の正本はこのコメントと Discord 通知。
 
 ## Phase 6: 結果処理
+
+engine 利用時は即時の OK、tick での再開、GitHub 上の承認、明示 PR、手動マージのいずれも、同じ ID の `task_get` を読み直す。
+後工程があれば Phase 5-4 の登録を確認する。承認は公開確認に使わない。マージ後は pending と next を保ち、
+片付け前に必要な作業場所・担当・次の確認を引き継ぐ。公開や反映が失敗したら同じ task_id に blocked と原因・再開条件・残作業を残す。
+許可された作業を終え、配布先の成果物や稼働版を確認して初めて
+`report({task_id,postMerge:"confirmed",status:"done",note:"確認先と結果"})` を行う。Release の存在だけでは完了にしない。
 
 ### OK（`harness-inbox` の `merge-ok`、またはチャットでの OK）
 
@@ -1113,7 +1125,10 @@ chat_rejection() (
 
 **人間が GitHub の画面から直接マージした場合**: Issue は `closes #{n}` で閉じるが、ラベルと worktree が残る。
 Step 0 で「closed なのに `harness:*` ラベルが残っている Issue」を見つけたら、`harness-phase {n} done` と
-worktree・tmux ウィンドウの片付けだけを行う。
+worktree・tmux ウィンドウの片付けだけを行う。engine 利用時はこの場合も上の後工程を確認し、作業場所が必要なら先に引き継ぐ。
+既に掃除済みで窓口から再報告を頼まれたら、実マージと同じ pending タスクの project・Issue・PR を確認し、
+`dle notify --project "$project" --event phase --phase done --issue "$issue" --pr "$pr"` で報告だけを行う。
+ラベル操作やマージを繰り返さず、`task_get` と `attention_list` を読み返す。対応が曖昧なら窓口に返す。
 
 ### NG（`merge-ng` / 承認待ち中のコメント）
 

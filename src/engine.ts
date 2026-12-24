@@ -72,6 +72,20 @@ import type {
 	WakeDetail,
 	WakeSend,
 } from "./supervisor.ts";
+import {
+	afterMerge,
+	answered,
+	blocked,
+	checkHandoffTo,
+	followUp,
+	latest,
+	matches,
+	reconcile,
+	type TaskPatch,
+	transition,
+	waitingId,
+} from "./task-reconcile.ts";
+import { readFacts, repoKey, validNumber } from "./task-reconcile-github.ts";
 import { validateToolArguments } from "./tool-validation.ts";
 import { type Cadence, classifyWork, periodicValidityMs, type ReadFailure, readWork, WorkClock } from "./work-wake.ts";
 import { resolveWorktreeRoot } from "./worktrees.ts";
@@ -184,6 +198,19 @@ export function limitGaveUpText(e: { names: string[]; attempts: number }): strin
 	return `⚠️ 使用量の上限が続いているため、worker ${e.names.join(", ")} の自動の起こしを ${e.attempts} 回で止めました。\n手順: 別アカウントに切り替えたら、\`dle restart --limited\`（上限中のみ）か \`dle restart --all [--except 名前]\` で起動し直してください。`;
 }
 
+function sameWait(current: Task, old: Task) {
+	return (
+		current.status === old.status &&
+		current.phase === old.phase &&
+		current.pr === old.pr &&
+		current.waiting === old.waiting &&
+		current.blockedAt === old.blockedAt &&
+		current.blockedBy === old.blockedBy &&
+		current.project === old.project &&
+		current.issue === old.issue
+	);
+}
+
 const str = (v: unknown): string => (typeof v === "string" ? v : typeof v === "number" ? String(v) : "");
 
 export interface EngineOptions {
@@ -239,12 +266,16 @@ export class Engine {
 	readonly sessions = new Map<string, Session>();
 	private pendingPermissions = new Map<string, string>(); // request_id → session name
 	private postQueue: Promise<unknown> = Promise.resolve(); // 論理投稿を直列にする
-	private postingAttentions = new Set<string>(); // 依頼を投稿中（messageId の保存前）の A-番号
+	private postingAttentions = new Map<string, Task | null>(); // 依頼を投稿中（messageId の保存前）の A-番号
 	private pendingAttentionMarks = new Map<string, AttentionMark>(); // 投稿中に閉じた依頼の印
 	private botUserId: string | null = null;
 	private instance?: EngineInstance;
 	private starting?: Promise<void>;
 	private stopping?: Promise<void>;
+	private reconcileController = new AbortController();
+	private reconcilePoll?: Promise<void>;
+	private reconcileOffset = 0;
+	private immediateReads = new Set<Promise<unknown>>();
 	private startupController = new AbortController();
 	private gatewayStarted = false;
 	private boardTimer: ReturnType<typeof setTimeout> | null = null;
@@ -400,6 +431,33 @@ export class Engine {
 		}
 	}
 
+	reconcileTasks(): Promise<void> {
+		const signal = this.reconcileController.signal;
+		if (signal.aborted) return Promise.resolve();
+		this.reconcilePoll ??= reconcile(
+			{
+				ledger: this.ledger,
+				exec: this.exec,
+				log: this.log,
+				signal,
+				changed: (project) => {
+					this.bump(project);
+					this.scheduleBoard();
+				},
+				deliver: (content, meta) => this.deliver("concierge", content, meta),
+			},
+			this.reconcileOffset,
+		)
+			.then((offset) => {
+				this.reconcileOffset = offset;
+			})
+			.catch(() => this.log("engine: task-reconcile 照合に失敗しました"))
+			.finally(() => {
+				this.reconcilePoll = undefined;
+			});
+		return this.reconcilePoll;
+	}
+
 	stop() {
 		this.startupController.abort();
 		this.stopping ??= this.stopInstance();
@@ -417,6 +475,8 @@ export class Engine {
 
 	private async stopServices() {
 		this.workController.abort();
+		this.reconcileController.abort();
+		await Promise.allSettled([...this.immediateReads, this.reconcilePoll]);
 		this.codexMonitor?.stop();
 		for (const name of this.workTargets.keys()) this.supervisor?.cancelPeriodicWake?.(name);
 		for (const finish of this.workLogs.values()) finish({ result: "stopped" });
@@ -852,6 +912,12 @@ export class Engine {
 	// --- ツール（窓口・worker・CLI から） -----------------------------------------------------
 	async call(who: Pick<Session, "role" | "name">, name: string, raw?: unknown): Promise<unknown> {
 		const a = validateToolArguments(name, raw);
+		if (["report", "task_create", "task_update", "notify"].includes(name)) {
+			for (const key of ["issue", "pr"]) {
+				const n = str(a[key]);
+				if (n && n !== "0" && !validNumber(n)) throw Error(`${key} の番号が不正です`);
+			}
+		}
 		const isConcierge = who.role === "concierge";
 		const isCli = who.role === "cli";
 		const conciergeOnly = () => {
@@ -916,6 +982,7 @@ export class Engine {
 			case "task_create": {
 				conciergeOnly();
 				const t = this.ledger.createTask({
+					...followUp(a),
 					project: str(a.project) || "-",
 					title: str(a.title),
 					issue: str(a.issue) || undefined,
@@ -927,7 +994,12 @@ export class Engine {
 			}
 			case "task_update": {
 				conciergeOnly();
-				const patch: Partial<Task> = {};
+				const old = this.ledger.strictTask(str(a.id)).task;
+				const patch: TaskPatch = {};
+				if (typeof a.handoffTo === "string") {
+					checkHandoffTo(old, a.handoffTo, this.ledger);
+					patch.handoffTo = a.handoffTo;
+				}
 				for (const k of ["title", "issue", "pr", "waiting", "next", "phase"] as const) {
 					if (typeof a[k] === "string") patch[k] = a[k] as string;
 				}
@@ -936,10 +1008,7 @@ export class Engine {
 						throw new Error(`status は ${TASK_STATUSES.join(" / ")}`);
 					patch.status = a.status as TaskStatus;
 				}
-				const t = this.ledger.updateTask(str(a.id), patch, str(a.note) || undefined);
-				if (patch.status === "done") await this.onTaskDone(t);
-				this.scheduleBoard();
-				return t;
+				return this.applyTask(old, { ...patch, ...followUp(a, old) }, str(a.note), "update");
 			}
 			case "refresh_checkpoint":
 				if (who.role !== "worker") throw new Error("refresh_checkpoint は worker だけが使えます");
@@ -1153,7 +1222,7 @@ export class Engine {
 		});
 		const att = added.attention;
 		// この後の投稿中に回答・解消されても印を取りこぼさないよう、投稿中の目印を同期的に付ける
-		this.postingAttentions.add(att.id);
+		this.postingAttentions.set(att.id, task);
 		try {
 			await this.markAll(added.resolved, "☑️");
 			return await this.postGate(project, gate, att, task, o);
@@ -1188,11 +1257,29 @@ export class Engine {
 			if (pending) await this.markAttention({ ...att, messageId }, pending);
 		}
 		if (task) {
-			this.ledger.updateTask(
-				task.id,
-				{ status: "waiting-human", waiting: `${att.id} ${label}${pr ? `（PR #${pr}）` : ""}`, ...(pr ? { pr } : {}) },
-				`${att.id} ${label}を依頼`,
-			);
+			const current = this.ledger.strictTask(task.id).task;
+			const own = this.ledger.strictAttention().filter((x) => x.taskId === task.id);
+			const last = latest(own);
+			// 投稿の間に回答・完了・再停止・置換があれば古い待ちを書き戻さない。
+			if (
+				last?.id === att.id &&
+				last.status === "open" &&
+				current.status !== "done" &&
+				current.project === project &&
+				current.issue === issue &&
+				sameWait(current, task)
+			) {
+				const phase = gate.kind === "merge" ? "awaiting-merge" : gate.kind;
+				const patch: TaskPatch = {
+					status: "waiting-human",
+					waiting: `${att.id} ${label}${pr ? `（PR #${pr}）` : ""}`,
+					...(pr ? { pr } : {}),
+					...(gate.kind === "blocked" ? { blockedAt: att.createdAt, blockedBy: att.id } : {}),
+				};
+				if (["blocked", "awaiting-merge", "interview"].includes(current.phase)) patch.phase = phase;
+				this.ledger.updateTask(task.id, transition(current, patch, "gate"), `${att.id} ${label}を依頼`);
+				this.bump(project);
+			}
 		}
 		this.deliver(
 			"concierge",
@@ -1320,7 +1407,7 @@ export class Engine {
 
 	/** harness-notify（harness-phase）から。人の判断が要る通知は A-番号を付けて投稿する */
 	private async notify(who: Pick<Session, "role" | "name">, a: Record<string, unknown>) {
-		const project = str(a.project) || (who.role === "worker" ? who.name : "");
+		const project = who.role === "worker" ? who.name : str(a.project);
 		if (!project) throw new Error("project が必要です");
 		const event = str(a.event);
 		const issue = str(a.issue);
@@ -1329,7 +1416,26 @@ export class Engine {
 		const url = str(a.url);
 		const body = str(a.body);
 		const gate = GATE_EVENTS[event];
-		const task = issue ? this.ledger.ensureTaskForIssue(project, issue, title) : null;
+		let task: Task | null = null;
+		if (issue && event === "phase" && ["done", "blocked", "awaiting-merge"].includes(str(a.phase))) {
+			const all = this.ledger.tasks().filter((t) => t.project === project && t.issue === issue);
+			const active = all.filter((t) => t.status !== "done");
+			const finished = all.filter((t) => t.status === "done" && (!pr || t.pr === pr));
+			if (active.length === 1 && a.phase !== "done") task = active[0] ?? null;
+			else if (active.length > 1 || finished.length > 1 || (active.length && finished.length)) {
+				this.log("engine: phase の対象が複数あります");
+				return { task: null };
+			}
+			if (!task && finished[0]) {
+				// 台帳は変えない。ただし先に done にされた task の最初の phase done でも、マージ完了は PR 単位の予約で1回だけ知らせる
+				// （再送では予約済みなので重複せず、claimed のまま残っていれば診断だけを残す）
+				if (a.phase === "done" && validNumber(pr))
+					await this.postMergeOnce(project, issue, pr, title || finished[0].title || "", false);
+				return { task: finished[0].id };
+			}
+			task = active[0] ?? null;
+		}
+		task ??= issue ? this.ledger.ensureTaskForIssue(project, issue, title) : null;
 
 		if (gate) {
 			return this.openGate(project, gate, { task, issue, pr, title, url, body, file: str(a.file) });
@@ -1338,15 +1444,36 @@ export class Engine {
 		if (event === "phase") {
 			const phase = str(a.phase);
 			const status = PHASE_STATUS[phase];
+			let postedPr = pr;
 			if (task && status) {
-				const t = this.ledger.updateTask(
-					task.id,
-					{ status, phase: phase === "done" ? "" : phase, ...(pr ? { pr } : {}) },
-					`フェーズ → ${phase}`,
-				);
-				if (status === "done") await this.onTaskDone(t);
-				else if (status === "ai-working")
-					await this.markAll(this.ledger.resolveAttentionForTask(task.id, "（作業再開）"), "☑️");
+				const effectivePr = pr || task.pr;
+				const wait = waitingId(task);
+				const special =
+					task.postMerge === "pending" ||
+					((blocked(task) ||
+						task.phase === "awaiting-merge" ||
+						(task.status === "waiting-human" &&
+							this.ledger.openAttention().some((x) => x.id === wait && x.kind === "merge"))) &&
+						validNumber(effectivePr));
+				if (phase === "done" && special) {
+					const verified = await this.confirmMerge(task, pr);
+					if (!verified) {
+						this.log(`engine: ${task.id} のマージを確認できないため保留します`);
+						return { task: task.id };
+					}
+					postedPr = task.pr;
+				} else {
+					if ((phase === "blocked" || phase === "awaiting-merge") && this.lateWait(task, phase, pr))
+						return { task: task.id };
+					const t = await this.applyTask(
+						task,
+						{ status, phase: phase === "done" ? "" : phase, ...(pr ? { pr } : {}) },
+						`フェーズ → ${phase}`,
+						"phase",
+					);
+					if (t.status === "ai-working")
+						await this.markAll(this.ledger.resolveAttentionForTask(task.id, "（作業再開）"), "☑️");
+				}
 			}
 			if (!issue && /^[1-9][0-9]*$/.test(pr) && (phase === "done" || phase === "blocked")) {
 				this.ledger.resolveAttentionForPr(
@@ -1356,12 +1483,8 @@ export class Engine {
 				);
 			}
 			// マージ完了は CI の webhook ではなく engine が知らせる（リポジトリ側に通知の仕組みを置かないため）
-			if (phase === "done" && pr) {
-				const p = this.ledger.projects().find((x) => x.name === project);
-				await this.post(project, `${title}（PR #${pr}）${p ? `\n<https://github.com/${p.repo}/pull/${pr}>` : ""}`, {
-					heading: { icon: "🔵", label: "マージ完了", ...(issue ? { issue } : {}) },
-				});
-			}
+			if (phase === "done" && postedPr)
+				await this.postMergeOnce(project, issue, postedPr, title || task?.title || "", task?.postMerge === "pending");
 			this.scheduleBoard();
 			// 強制整理の機会。失敗しても phase の台帳報告は成功のまま返す（GitHub の遷移を巻き戻さない）
 			const refreshBoundary = await this.phaseOpportunity(project, issue, phase, a).catch((e: Error) => {
@@ -1379,6 +1502,109 @@ export class Engine {
 			});
 		this.scheduleBoard();
 		return { task: task?.id ?? null };
+	}
+
+	private lateWait(t: Task, phase: string, pr: string) {
+		const kind = phase === "blocked" ? "blocked" : "merge";
+		if (pr && t.pr && pr !== t.pr) return true;
+		const list = this.ledger.strictAttention().filter((x) => x.taskId === t.id && x.project === t.project);
+		const gate = latest(list.filter((a) => a.kind === kind && matches(t, a)));
+		if (!gate) return !!t.waiting && !!waitingId(t);
+		return gate.status === "resolved" || latest(list)?.id !== gate.id || !!(t.waiting && waitingId(t) !== gate.id);
+	}
+
+	private async confirmMerge(t: Task, pr: string) {
+		const l = this.ledger,
+			signal = this.reconcileController.signal;
+		if (signal.aborted || !validNumber(t.issue) || !validNumber(t.pr) || (pr && pr !== t.pr)) return false;
+		const registration = () => l.wakeProjects().find((x) => x.name === t.project);
+		const p = registration();
+		if (!p || !repoKey(p.repo) || p.name === "-") return false;
+		const text = l.strictTask(t.id).text;
+		const own = () => l.strictAttention().filter((a) => a.taskId === t.id && a.project === t.project);
+		const list = own();
+		const gates = list.filter((a) => matches(t, a) && a.kind === "merge" && a.pr === t.pr);
+		const gate = latest(gates);
+		if (
+			gates.filter((a) => a.status === "open").length > 1 ||
+			(!pr && list.some((a) => a.kind === "merge" && a.status === "open" && a.pr !== t.pr))
+		)
+			return false;
+		const repo = repoKey(p.repo);
+		const request = readFacts(new Map([[repo, [{ issue: "", pr: t.pr }]]]), this.exec, signal, this.log);
+		this.immediateReads.add(request);
+		const result = await request.finally(() => this.immediateReads.delete(request));
+		const remote = result.data.get(repo);
+		if (
+			signal.aborted ||
+			remote?.pr.get(t.pr)?.state !== "MERGED" ||
+			JSON.stringify(p) !== JSON.stringify(registration()) ||
+			l.strictTask(t.id).text !== text ||
+			JSON.stringify(list) !== JSON.stringify(own()) ||
+			l.tasks().filter((x) => x.project === t.project && x.issue === t.issue && x.status !== "done").length !== 1
+		)
+			return false;
+		// 後工程も別の停止もない通常の完了は、実マージ確認後に従来の完了処理を通す。
+		if (t.postMerge !== "pending" && !blocked(t)) {
+			await this.applyTask(t, { status: "done" }, "フェーズ → done", "phase");
+			return !signal.aborted;
+		}
+		const closed: Attention[] = [];
+		let repaired = false;
+		if (gate?.status === "open") {
+			closed.push(
+				...l.resolveMergedAttention({
+					project: t.project,
+					repo: p.repo,
+					taskId: t.id,
+					issue: t.issue,
+					pr: t.pr,
+					attentionId: gate.id,
+				}),
+			);
+			if (!closed.length) return false;
+		} else if (gate?.answer === "（PR merged）" && l.listedAttention().has(gate.id)) {
+			l.refreshAttentionList();
+			repaired = true;
+		}
+		const current = own();
+		if (gate && (current.find((a) => a.id === gate.id)?.status !== "resolved" || l.listedAttention().has(gate.id)))
+			throw Error("マージ依頼の保存を確認できません");
+		const patch = afterMerge(t, gate, current, remote);
+		if (closed.length || repaired || Object.keys(patch).length) {
+			l.updateTask(t.id, patch, `PR #${t.pr} マージ確認 ${gate?.id ?? ""}`.trim());
+			this.bump(t.project);
+			this.scheduleBoard();
+		}
+		await this.markAll(closed, "☑️");
+		return !signal.aborted;
+	}
+
+	private async postMergeOnce(project: string, issue: string, pr: string, title: string, pending: boolean) {
+		const p = this.ledger.projects().find((x) => x.name === project);
+		// 投稿後の保存中断・再起動でも二重送信しないよう、投稿を始める前に PR 単位で予約する。
+		const key = createHash("sha256")
+			.update(JSON.stringify([project, p?.repo.toLowerCase(), pr]))
+			.digest("hex");
+		const dir = path.join(this.ledger.dir, "merge-posts");
+		mkdirSync(dir, { recursive: true });
+		const file = path.join(dir, key);
+		try {
+			writeFileSync(file, "claimed\n", { flag: "wx", mode: 0o600 });
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+			if (readFileSync(file, "utf8") !== "sent\n")
+				this.log("engine: マージ完了の送信結果が不明です。元投稿を確認してください");
+			return;
+		}
+		await this.post(
+			project,
+			`${title}（PR #${pr}）${pending ? "。公開・反映は未確認です" : ""}${p ? `\n<https://github.com/${p.repo}/pull/${pr}>` : ""}`,
+			{
+				heading: { icon: "🔵", label: "マージ完了", ...(issue ? { issue } : {}) },
+			},
+		);
+		writeFileSync(file, "sent\n");
 	}
 
 	// --- harness-phase の遷移直後の強制整理 ---------------------------------------------------------
@@ -1553,6 +1779,10 @@ export class Engine {
 			const r = checkNextText(i.text);
 			if (!r.ok) return reject("checkpoint-invalid", "next-text-invalid", { task_id: i.task_id, rule: r.rule });
 		}
+		for (const t of open) {
+			if (t.postMerge === "pending" && !finalNext.get(t.id)?.trim())
+				return reject("checkpoint-invalid", "next-text-invalid", { task_id: t.id, rule: "empty" });
+		}
 		const own = open.find((t) => t.issue === ticket.issue);
 		if (own && finalNext.get(own.id) === "")
 			return reject("checkpoint-invalid", "next-text-invalid", { task_id: own.id, rule: "empty" });
@@ -1595,20 +1825,51 @@ export class Engine {
 	/** worker からの進み具合の報告（harness-phase を通らない作業の記録） */
 	private async report(who: Pick<Session, "role" | "name">, a: Record<string, unknown>) {
 		const project = who.role === "worker" ? who.name : str(a.project);
-		const taskId =
-			str(a.task_id) ||
-			(str(a.issue)
-				? this.ledger.ensureTaskForIssue(project, str(a.issue), str(a.title) || "（件名は未取得）").id
-				: "");
-		if (!taskId) throw new Error("task_id か issue が必要です");
-		const patch: Partial<Task> = {};
+		if (who.role === "worker" && !project) throw Error("project が必要です");
+		const taskId = str(a.task_id),
+			issue = str(a.issue);
+		if (!taskId && !issue) throw Error("task_id か issue が必要です");
+		if (!taskId && !project) throw Error("project が必要です");
+		if (!taskId && a.postMerge === "confirmed") throw Error("公開確認には task_id が必要です");
+		const rows = taskId ? [] : this.ledger.tasks().filter((t) => t.issue === issue && t.project === project);
+		const candidates = rows.filter((t) => t.status !== "done");
+		if (candidates.length > 1) throw Error(`task_id を指定してください: ${candidates.map((t) => t.id).join(", ")}`);
+		let old = taskId ? this.ledger.strictTask(taskId).task : candidates[0];
+		if (
+			old &&
+			((project && old.project !== project) ||
+				(issue && old.issue !== issue) ||
+				(taskId && old.pr && a.pr !== undefined && a.pr !== old.pr))
+		)
+			throw Error("task_id と project / Issue / PR が一致しません");
+		if (
+			!taskId &&
+			((a.postMerge && old?.postMerge) || (!old && rows.some((t) => t.postMerge && (!a.pr || a.pr === t.pr))))
+		)
+			throw Error("後工程の報告には task_id が必要です");
+		if (!taskId && old?.postMerge === "pending" && old.pr && a.pr !== undefined && a.pr !== old.pr)
+			throw Error("後工程の PR が一致しません");
+		const patch: TaskPatch = {};
 		if (typeof a.status === "string" && (TASK_STATUSES as string[]).includes(a.status))
 			patch.status = a.status as TaskStatus;
-		if (typeof a.pr === "string") patch.pr = a.pr;
+		if (typeof a.pr === "string") {
+			patch.pr = a.pr;
+		}
 		if (typeof a.next === "string") patch.next = a.next;
-		const t = this.ledger.updateTask(taskId, patch, str(a.note) || undefined);
-		this.bump(t.project);
-		if (patch.status === "done") await this.onTaskDone(t);
+		Object.assign(patch, followUp(a, old));
+		old ??= this.ledger.ensureTaskForIssue(project, issue, str(a.title) || "（件名は未取得）");
+		return this.applyTask(old, patch, str(a.note));
+	}
+
+	private async applyTask(old: Task, input: TaskPatch, note: string, source: "manual" | "phase" | "update" = "manual") {
+		if (old.status === "done" && old.postMerge === "confirmed" && input.postMerge === "confirmed") return old;
+		const t = this.ledger.updateTask(
+			old.id,
+			transition(old, input, source === "phase" ? "phase" : "manual"),
+			note || undefined,
+		);
+		if (source !== "update" || Object.keys(input).some((k) => k !== "next")) this.bump(t.project);
+		if (old.status !== "done" && t.status === "done") await this.onTaskDone(t);
 		this.scheduleBoard();
 		return t;
 	}
@@ -1681,8 +1942,20 @@ export class Engine {
 			);
 			this.requestWake(a.project, `回答 ${a.id}`);
 		}
-		if (a.taskId)
-			this.ledger.updateTask(a.taskId, { status: "ai-working", waiting: "" }, `${a.id} 回答: ${answer.slice(0, 80)}`);
+		if (a.taskId && delivery !== "none" && answer.trim()) {
+			const handed = this.ledger.handed(a.id);
+			const task = this.ledger.strictTask(a.taskId).task;
+			const posting = this.postingAttentions.get(a.id);
+			// 投稿完了前には waiting がまだない。投稿を始めた時と同じ停止にだけ依頼を結び付ける。
+			const during = posting && sameWait(task, posting) && !task.waiting && (!task.pr || !a.pr || task.pr === a.pr);
+			const target = during ? { ...task, waiting: a.id, pr: a.pr || task.pr } : task;
+			const patch = handed && answered(target, handed, this.ledger.strictAttention());
+			if (patch && during && a.pr) patch.pr = a.pr;
+			if (patch) {
+				this.ledger.updateTask(a.taskId, patch, `${a.id} 回答を配送、作業再開`);
+				this.bump(task.project);
+			}
+		}
 		this.scheduleBoard();
 		// 保存・配信を終えてから印を付ける（印の失敗で回答は取り消さない）
 		await this.markAttention(a, "✅");

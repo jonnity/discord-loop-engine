@@ -47,6 +47,7 @@ import { Rest } from "./rest.ts";
 import { parseRestartArgs } from "./restart-args.ts";
 import { cmdRunner } from "./runner.ts";
 import { Supervisor, tmuxRunner } from "./supervisor.ts";
+import { scheduleReconcile } from "./task-reconcile.ts";
 
 const SELF = fileURLToPath(import.meta.url);
 const BIN = path.join(path.dirname(SELF), "..", "bin", "dle");
@@ -314,6 +315,7 @@ async function cmdStart() {
 	recordCoverage();
 	// channel の再接続を待ってから起動判定する（engine 再起動時に既存セッションを二重起動しない）
 	timers.push(setTimeout(tick, 15_000), setInterval(tick, 30_000));
+	timers.push(scheduleReconcile(() => engine?.reconcileTasks()));
 	const ci = () => engine?.ciTick().catch((e: Error) => log(`ci: ${e.message}`));
 	timers.push(setTimeout(ci, 20_000), setInterval(ci, 5 * 60_000));
 	const queue = () => engine?.queueTick().catch(() => log("engine: 仕事判定の実行に失敗しました"));

@@ -33,6 +33,10 @@ export interface ToolDef {
 }
 
 const s = (description: string) => ({ type: "string" as const, description });
+const followUp = {
+	postMerge: s("残作業は pending と next、公開確認は confirmed と done と根拠の note"),
+	releaseTag: s("GitHub Release を期待するときの正確なタグ"),
+};
 export const TOOLS: ToolDef[] = [
 	{
 		name: "reply",
@@ -84,6 +88,7 @@ export const TOOLS: ToolDef[] = [
 			additionalProperties: false,
 			type: "object",
 			properties: {
+				...followUp,
 				project: s("プロジェクト名（リポジトリ外の用事は -）"),
 				title: s("件名"),
 				issue: s("Issue 番号"),
@@ -101,6 +106,8 @@ export const TOOLS: ToolDef[] = [
 			additionalProperties: false,
 			type: "object",
 			properties: {
+				...followUp,
+				handoffTo: s("同じプロジェクトの引継ぎ先のタスク ID"),
 				id: s("T-0007 など"),
 				status: s("inbox/queued/ai-working/waiting-human/blocked/done"),
 				title: s(""),
@@ -270,6 +277,7 @@ export const TOOLS: ToolDef[] = [
 			additionalProperties: false,
 			type: "object",
 			properties: {
+				...followUp,
 				issue: s("Issue 番号"),
 				task_id: s("T-0007 など"),
 				status: s("ai-working/blocked/done など"),

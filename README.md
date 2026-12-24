@@ -326,7 +326,7 @@ A の取下げは保証しません。架空回答・台帳直接編集で取り
 tick ごとに無条件でコメント・通知・A を増やしません。長い変換は呼出し側 timeout を延長します。
 SIGKILL/親の無信号終了では trap の回収保証はありません。
 
-更新時は engine・plugin・CLI・worker を揃えて再起動します。protocol は4です（停止中の投稿の回収で、窓口へ渡す属性と窓口の扱いを足したため。3の接続元は hello で拒否される。それ以前は notify の引数と結果、worker 用の `refresh_checkpoint` を足したため。2の接続元は hello で拒否される）。既存の先頭 message_id/A 出力は互換です。
+更新時は engine・plugin・CLI・worker を揃えて再起動します。protocol は5です（後工程の報告と窓口への照合通知に対応。4以前は hello で拒否される。4では停止中の投稿の回収で、窓口へ渡す属性と窓口の扱いを足したため。3の接続元は hello で拒否される。それ以前は notify の引数と結果、worker 用の `refresh_checkpoint` を足したため。2の接続元は hello で拒否される）。既存の先頭 message_id/A 出力は互換です。
 旧 engine の不完全 receipt を成功扱いしません（添付の content_type を返さない旧 engine では動画の添付の確認が失敗するので、揃えて再起動してください）。認証 login を変えた場合は新 login で再依頼します。
 
 | 受け入れ条件 | 自動確認 | 人の確認 |
@@ -1149,9 +1149,30 @@ idle 整理（上記）は worker が待機に入らないと動かない。harn
   `expected`（worker が読んだ現在の `next`）と現在値の一致を確かめる。窓口が先に書いた指示は上書きせず、一致しなければ何も書かない
 - 診断: `DLE_HOME/refresh/decisions` に `trigger: "phase"`・`thresholdTokens` つきで1機会につき1行。`trigger` の無い旧行は idle として読む。
   next・handoff の本文・hash・パス・ticket は保存しない
-- 配布: engine・plugin・CLI・worker の版を揃える必要がある（protocol 4）。更新・再起動は本人が安全な時機に行う。
+- 配布: engine・plugin・CLI・worker の版を揃える必要がある（protocol 5）。更新・再起動は本人が安全な時機に行う。
   強制だけを止めるには `worker.refresh.forceMaxTokens: 0`。idle の観測（3日）と前後7日の cache read 比較は、実装・マージを待たせない並行の運用確認
 
+
+### タスクの完了と毎時の照合
+
+マージ後にタグ・ビルド・公開・反映などが残るときは、承認依頼前に同じタスクの `postMerge` を `pending` にし、`next` に残作業を記録します。
+GitHub Release を予定する場合だけ `releaseTag` にタグを指定します。引継ぎ元には `handoffTo` で同一プロジェクトの後継 ID を残せます。
+承認の OK は回答として配送されます。実マージを確認した phase done で該当するマージ依頼だけが解決し、公開作業は残ります。
+配布先・稼働版を確認後、同じタスクに `postMerge: "confirmed"`、`status: "done"` と根拠の `note` を一緒に報告します。
+既存の next の文面から後工程の有無を推測しません。
+
+engine は起動時と1時間ごとに稼働中の harness / native の完了分を含む台帳を照合します。実行ユーザーの gh に Issue・PR・Release の読取権限が必要です。
+権限不足、制限、タイムアウトによる欠測は保留します。未取得の件名（Issue 優先）と、現在の停止が回答の配送または実マージで解けたことを確認できた blocked だけを修正します。
+回答の配送には outbox への保存を含めます。後から発生した停止に以前のマージは使いません。
+後工程中に Issue が閉じるのは正常です。タグだけ、draft、prerelease は正式公開の確認には使いません。
+完了の早すぎ、閉じ忘れ、重複の疑いなどは原因ごとに窓口へ一度伝え、確認後に担当が対応します。自動で公開・統合・削除・Issue の変更はしません。
+
+マージ依頼が残った場合も毎時照合では閉じません。窓口が実マージと対象を確かめ、担当が phase done を再報告します。
+`DLE_HOME/task-reconcile.json` は継続中の通知、`merge-posts/` は PR ごとの投稿記録です。単一 engine とローカルファイルシステムを前提に、
+送信前に記録して二重投稿を避けます。異常終了で claimed のままなら未達の可能性があります。元投稿・窓口・outbox・journal を確認し、記録を消して再送しないでください。
+旧版に戻す際は書き込みを止め、バックアップと新しい更新を照合してください。追加項目を知らない旧版による再保存を避けてください。
+
+### 定期起床
 
 起床が有効な harness worker は engine が起こす。engine は60秒ごとに `gh` と台帳を読み、
 open な `harness:` ラベル付き Issue、認証主体自身または Dependabot の open PR（draft 含む）、
@@ -1690,7 +1711,7 @@ SIGKILL・マシン停止後は、使用した TMPDIR の一時領域と残る�
 | DLE_HOME の兄弟配置で Bot 用 .env を祖先から外す | `test/worktrees.test.ts` W1/W2 | symlink・他の祖先の .env |
 | WT 内でも main 設定/.env、実行 cwd は WT | `tests/harness/worktrees.sh` W8、config/gate/notify | 各 notify.envFiles・秘密ファイル |
 | 信号時は trap 回収と128+nに限定 | `test/harness-gate.test.ts` G6（各信号3回） | SIGKILL、子孫、回収の遅延 |
-| engine/channel の通信形式・必須項目を維持 | `test/engine.test.ts`、PROTOCOL_VERSION=4（`test/refresh-phase.test.ts`） | plugin 更新と実 engine/worker 再起動後の確認 |
+| engine/channel の通信形式・必須項目を維持 | `test/engine.test.ts`、PROTOCOL_VERSION=5（`test/refresh-phase.test.ts`） | plugin 更新と実 engine/worker 再起動後の確認 |
 
 ### 設計品質チェックリストとレビュー
 
