@@ -5,6 +5,7 @@
 # 終了コード（systemd の Restart=always・RestartPreventExitStatus=71 と組む）:
 #   71  起動してはいけない（public・登録なし・書式違反）。再試行されない
 #   72  WSL interop が有効。再試行される（無効化されれば自動で起動する）
+#   74  環境の不備（getent が空・runner ごとの HOME を用意できない など）。再試行される
 #   75  判定できない（ネットワーク失敗・429・403・301・5xx）。再試行される
 #   それ以外の失敗（想定外・構文エラー・127）も 71 以外なので、再試行される
 # Why not ExecCondition: systemd 自身の exec 失敗（200 番台）が「条件を満たさない」扱いで再試行されない。
@@ -26,6 +27,10 @@
 # .cargo/bin を最後に置く理由: dle-runner が書ける場所なので、system ディレクトリのコマンドを同名で隠させない。
 # dir が相対パスや : 入りのときは .cargo/bin を足さない（cd "$dir" の後に相対要素が PATH に入る・要素が分割される）。
 # 同じ場合は Rust の2 homeも注入せず、既存どおり呼出元の値を引き継ぐ。正常時だけ runner ごとの値へ置き換える。
+# HOME も同じ扱い（dir が不正なら注入せず引き継ぐ。正常時だけ <runner>/home に置き換える）。
+# Why not PNPM_HOME を渡す: pnpm/action-setup は dest（既定 ~/setup-pnpm）を消して作り直し、PNPM_HOME を自分で上書きする。
+#   dest は HOME で決まるので、HOME を runner ごとに分ける。
+# Why not 共有の HOME に戻して起動する: <runner>/home が使えないまま黙って起動すると、pnpm の競合が気付かれずに再発する。74 で止める。
 
 set -u
 export PATH=/usr/bin:/bin
@@ -74,6 +79,14 @@ case $code in
 	*)
 		export CARGO_HOME="$dir/.cargo" RUSTUP_HOME="$dir/.rustup"
 		run_path=$run_path:$CARGO_HOME/bin
+		run_home=$dir/home
+		# シンボリックリンク・ディレクトリ以外は使わない（共有の HOME に戻すと競合が黙って再発する）
+		if [ -L "$run_home" ] || { [ -e "$run_home" ] && [ ! -d "$run_home" ]; }; then
+			echo "runner ごとの HOME（$run_home）がディレクトリでないので起動しない" >&2
+			exit 74
+		fi
+		[ -d "$run_home" ] || mkdir -m 700 -- "$run_home" || exit 74
+		export HOME="$run_home"
 		;;
 	esac
 	PATH="$run_path" exec "$dir/run.sh"
