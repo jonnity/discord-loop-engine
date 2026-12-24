@@ -56,6 +56,7 @@ function fixture() {
 		tag: null as Record<string, unknown> | null,
 		repo: project.repo,
 		failure: false,
+		sendFail: false,
 		before: undefined as undefined | (() => Promise<void>),
 	};
 	const exec: Run = async (cmd, args, opts) => {
@@ -91,6 +92,7 @@ function fixture() {
 				editMessage: () => Promise.resolve(),
 				pin: () => Promise.resolve(),
 				sendMessage: (_id, m) => {
+					if (remote.sendFail && m.content.includes("マージ完了")) return Promise.reject(new Error("REST 429"));
 					posts.push(m.content);
 					return Promise.resolve({ id: String(posts.length) });
 				},
@@ -672,4 +674,31 @@ test("T2/T3 確認後の後着した待ち・後工程の再報告で別行を�
 	await assert.rejects(report({ issue: "9", pr: "12", status: "blocked" }));
 	assert.equal(l.tasks().length, 1);
 	assert.equal(l.task(id)?.status, "done");
+});
+
+test("T3 先に done にされた task でも最初の phase done でマージ完了を1回投稿し、再送で重複しない", async () => {
+	const { e, l, report, done, posts, logs } = fixture();
+	const t = await report({ issue: "9", pr: "12", title: "通常", status: "ai-working" });
+	await report({ task_id: t.id, status: "done" });
+	assert.equal(l.task(t.id)?.status, "done");
+	await done();
+	assert.equal(posts.filter((s) => s.includes("マージ完了")).length, 1);
+	await done();
+	assert.equal(posts.filter((s) => s.includes("マージ完了")).length, 1);
+	assert.equal(l.tasks().length, 1);
+	assert.equal(logs.filter((m) => m.includes("送信結果が不明")).length, 0);
+	void e;
+});
+
+test("T3 マージ完了の投稿が失敗して claimed が残った再送は、投稿せず診断を残す", async () => {
+	const { l, report, done, posts, logs, remote } = fixture();
+	const t = await report({ issue: "9", pr: "12", title: "通常", status: "ai-working" });
+	remote.sendFail = true;
+	await assert.rejects(done());
+	remote.sendFail = false;
+	assert.equal(l.task(t.id)?.status, "done");
+	await done();
+	assert.equal(posts.filter((s) => s.includes("マージ完了")).length, 0);
+	assert.equal(logs.filter((m) => m.includes("送信結果が不明")).length, 1);
+	assert.equal(l.tasks().length, 1);
 });

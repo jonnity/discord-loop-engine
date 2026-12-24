@@ -1426,7 +1426,13 @@ export class Engine {
 				this.log("engine: phase の対象が複数あります");
 				return { task: null };
 			}
-			if (!task && finished[0]) return { task: finished[0].id };
+			if (!task && finished[0]) {
+				// 台帳は変えない。ただし先に done にされた task の最初の phase done でも、マージ完了は PR 単位の予約で1回だけ知らせる
+				// （再送では予約済みなので重複せず、claimed のまま残っていれば診断だけを残す）
+				if (a.phase === "done" && validNumber(pr))
+					await this.postMergeOnce(project, issue, pr, title || finished[0].title || "", false);
+				return { task: finished[0].id };
+			}
 			task = active[0] ?? null;
 		}
 		task ??= issue ? this.ledger.ensureTaskForIssue(project, issue, title) : null;
