@@ -66,7 +66,10 @@ const cases: Record<string, Record<string, string>> = {
 		phase: "S",
 		from_phase: "S",
 		transition_id: "S",
+		dispatch: "S",
 	},
+	dispatches_list: { project: "S", all: "B" },
+	dispatch_close: { id: "S!", note: "S" },
 	restart: { name: "S", limited: "B", all: "B", except: "S[]" },
 	refresh_checkpoint: { boundary_id: "S!", handoff_sha256: "S!", handoff_bytes: "N!", next: "R[]!" },
 };
@@ -100,8 +103,8 @@ function failure(name: string, args: unknown, ...parts: string[]) {
 	);
 }
 
-test("共通カタログは27ツールの必須・型・未知キーを検査する", () => {
-	assert.equal(TOOLS.length, 27);
+test("共通カタログは29ツールの必須・型・未知キーを検査する", () => {
+	assert.equal(TOOLS.length, 29);
 	assert.deepEqual(TOOLS.map((t) => t.name).sort(), Object.keys(cases).sort());
 	for (const [name, fields] of Object.entries(cases)) {
 		const schema = TOOLS.find((t) => t.name === name)?.inputSchema;

@@ -1151,11 +1151,11 @@ test("T6: 窓口は強制しない（concierge の refresh に強制の閾値は
 
 // --- T9: 実の channel・CLI・socket で通す ---------------------------------------------------------
 
-test("T9: 実 socket で protocol 5 だけが繋がり、refresh_checkpoint は worker のツール一覧にだけ出る", async () => {
+test("T9: 実 socket で protocol 6 だけが繋がり、refresh_checkpoint は worker のツール一覧にだけ出る", async () => {
 	const c = await start();
 	try {
-		assert.equal(PROTOCOL_VERSION, 5);
-		for (const protocol of [3, 4]) {
+		assert.equal(PROTOCOL_VERSION, 6);
+		for (const protocol of [3, 4, 5]) {
 			const old = net.connect(path.join(c.home, "engine.sock"));
 			const got: Record<string, unknown>[] = [];
 			old.on(

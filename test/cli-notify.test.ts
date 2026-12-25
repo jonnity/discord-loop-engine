@@ -302,3 +302,44 @@ test("T11: dle notify --from_phase/--transition_id は engine へ文字列で届
 		rmSync(home, { recursive: true, force: true });
 	}
 });
+
+test("T10: dle notify --dispatch は engine へ文字列 D-番号で届く", async () => {
+	const home = mkdtempSync(path.join(os.tmpdir(), "dle-disp-"));
+	const socket = path.join(home, "engine.sock");
+	writeFileSync(
+		path.join(home, "config.json"),
+		JSON.stringify({ socketPath: socket, channelIds: ["900"], allowedUserIds: ["111"] }),
+	);
+	const received: Record<string, unknown>[] = [];
+	const server = net.createServer((s) => {
+		s.on("error", () => {});
+		s.on(
+			"data",
+			lineReader<{ type: string; id?: string; args?: Record<string, unknown> }>((m) => {
+				if (m.type === "hello") s.write(`${JSON.stringify({ type: "welcome", protocol: PROTOCOL_VERSION })}\n`);
+				if (m.type === "call") {
+					received.push(m.args ?? {});
+					s.end(
+						`${JSON.stringify({ type: "result", id: m.id, ok: true, data: { dispatch: { id: "D-3", result: "closed" } } })}\n`,
+					);
+				}
+			}),
+		);
+	});
+	await new Promise<void>((r) => server.listen(socket, r));
+	try {
+		const r = await new Promise<{ code: number; stdout: string; stderr: string }>((resolve) =>
+			execFile(
+				path.resolve("bin/dle"),
+				["notify", "--json", "--project", "p", "--event", "info", "--body", "b", "--dispatch", "D-3"],
+				{ timeout: 5000, env: { ...process.env, DLE_HOME: home, DLE_SOCKET: socket } },
+				(err, stdout, stderr) => resolve({ code: err ? Number(err.code) : 0, stdout, stderr }),
+			),
+		);
+		assert.equal(r.code, 0, r.stderr);
+		assert.deepEqual(received[0], { project: "p", event: "info", body: "b", dispatch: "D-3" });
+	} finally {
+		await new Promise<void>((r) => server.close(() => r()));
+		rmSync(home, { recursive: true, force: true });
+	}
+});

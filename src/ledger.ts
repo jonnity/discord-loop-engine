@@ -278,6 +278,84 @@ function wakeAttention(raw: unknown): raw is Attention {
 	);
 }
 
+export type DispatchClose = "info" | "engine" | "merge" | "concierge";
+/** 完了の投稿の予約と結果。1 依頼につき 1 つ（late = merge／concierge で閉じた後の worker の info） */
+export interface DispatchPost {
+	by: "info" | "engine" | "late";
+	state: "claimed" | "sent" | "failed" | "unknown";
+	/** 戻し・確定のときに自分の予約かを確かめる */
+	token: string;
+	claimedAt: string;
+	sentAt?: string;
+}
+/** 窓口の依頼（dispatch）の記録。dispatches.json に持つ */
+export interface Dispatch {
+	id: string;
+	project: string;
+	taskId: string;
+	text: string;
+	createdAt: string;
+	status: "open" | "closed";
+	closedAt?: string;
+	closedBy?: DispatchClose;
+	/** 紐づくタスクが done に「変わった」時刻。dispatch 時に既に done のタスクでは付けない */
+	ledgerDoneAt?: string;
+	doneNote?: string;
+	/** PR ありで done になり、マージ完了の sent を待っている PR 番号 */
+	mergePr?: string;
+	post?: DispatchPost;
+}
+export interface DispatchFile {
+	version: 1;
+	seq: number;
+	items: Dispatch[];
+	/** 最後に窓口へ送った滞留一覧（再起動しても二重に送らないため） */
+	overdue?: { ids: string[]; sentAt: string };
+}
+const DISPATCH_PRUNE_MS = 7 * 86_400_000;
+
+function checkDispatchFile(raw: unknown): DispatchFile {
+	const bad = () => new Error("dispatches.json の形が不正です");
+	if (!isObject(raw) || raw.version !== 1 || !Number.isSafeInteger(raw.seq) || !Array.isArray(raw.items)) throw bad();
+	const str = (v: unknown) => typeof v === "string";
+	const opt = (v: unknown) => v === undefined || typeof v === "string";
+	for (const d of raw.items as unknown[]) {
+		if (
+			!isObject(d) ||
+			!str(d.id) ||
+			!str(d.project) ||
+			!str(d.taskId) ||
+			!str(d.text) ||
+			!str(d.createdAt) ||
+			(d.status !== "open" && d.status !== "closed") ||
+			!opt(d.closedAt) ||
+			!(d.closedBy === undefined || ["info", "engine", "merge", "concierge"].includes(d.closedBy as string)) ||
+			!opt(d.ledgerDoneAt) ||
+			!opt(d.doneNote) ||
+			!opt(d.mergePr)
+		)
+			throw bad();
+		if (d.post !== undefined) {
+			const p = d.post;
+			if (
+				!isObject(p) ||
+				!["info", "engine", "late"].includes(p.by as string) ||
+				!["claimed", "sent", "failed", "unknown"].includes(p.state as string) ||
+				!str(p.token) ||
+				!str(p.claimedAt) ||
+				!opt(p.sentAt)
+			)
+				throw bad();
+		}
+	}
+	if (raw.overdue !== undefined) {
+		const o = raw.overdue;
+		if (!isObject(o) || !Array.isArray(o.ids) || !o.ids.every((x) => typeof x === "string") || !str(o.sentAt))
+			throw bad();
+	}
+	return raw as unknown as DispatchFile;
+}
+
 const pad = (n: number, w: number) => String(n).padStart(w, "0");
 
 export class Ledger {
@@ -344,6 +422,47 @@ export class Ledger {
 			}
 		}
 		return seen as Record<string, Record<string, PhaseRefreshSeen>>;
+	}
+
+	/**
+	 * dispatches.json を厳格に読む。壊れていれば投げる（空とみなして上書きしない）。ファイルが無ければ空。
+	 */
+	strictDispatches(): DispatchFile {
+		const file = path.join(this.dir, "dispatches.json");
+		if (!existsSync(file)) return { version: 1, seq: 0, items: [] };
+		return checkDispatchFile(JSON.parse(readFileSync(file, "utf8")));
+	}
+
+	/** 保存のたびに、閉じて 7 日を過ぎた記録（投稿中のものを除く）を消す */
+	saveDispatches(f: DispatchFile) {
+		const nowMs = this.now().getTime();
+		const items = f.items.filter(
+			(d) =>
+				!(
+					d.status === "closed" &&
+					d.post?.state !== "claimed" &&
+					d.closedAt &&
+					nowMs - Date.parse(d.closedAt) > DISPATCH_PRUNE_MS
+				),
+		);
+		writeAtomic(path.join(this.dir, "dispatches.json"), `${JSON.stringify({ ...f, items }, null, 2)}\n`, 0o600);
+	}
+
+	/** 依頼を記録して D-番号を採番する（読み→採番→保存は同期） */
+	addDispatch(input: { project: string; taskId: string; text: string; createdAt: string }): Dispatch {
+		const f = this.strictDispatches();
+		f.seq += 1;
+		const d: Dispatch = {
+			id: `D-${f.seq}`,
+			project: input.project,
+			taskId: input.taskId,
+			text: input.text.slice(0, 200),
+			createdAt: input.createdAt,
+			status: "open",
+		};
+		f.items.push(d);
+		this.saveDispatches(f);
+		return d;
 	}
 
 	saveState(patch: Partial<State>) {

@@ -10,7 +10,11 @@
 # 使い方:
 #   harness-notify --event <種別> --title <Issueタイトル> --url <開いてほしいURL> \
 #     [--issue N] [--pr N] [--body <短い要約>] [--file <添付ファイル>] \
-#     [--project <名前>] [--repo <owner/repo>] [--dry-run]
+#     [--project <名前>] [--repo <owner/repo>] [--dispatch <D-番号>] [--dry-run]
+#
+# プロジェクト名は --project → DLE_PROJECT（engine の登録名）→ harness.json の .project → repo 名 の順で決める。
+# --dispatch は窓口の依頼（D-番号）の完了を知らせる info（--event info のときだけ）。engine が依頼を閉じ、
+# 照合できなかったときは stderr に警告する（--json の有無によらず engine の結果を読む）。
 #
 # 種別: interview | merge-request | blocked | ci-red | merged | started | info
 #
@@ -28,9 +32,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cfg() { "$SCRIPT_DIR/harness-config" "$@" 2>/dev/null || true; }
 
-EVENT="" TITLE="" URL="" ISSUE="" PR="" BODY="" FILE="" PROJECT="" REPO="" DRY_RUN=0 JSON=0 CHECK_TARGET=0 SEEN_FILE=0
+EVENT="" TITLE="" URL="" ISSUE="" PR="" BODY="" FILE="" PROJECT="" REPO="" DISPATCH="" DRY_RUN=0 JSON=0 CHECK_TARGET=0 SEEN_FILE=0
 while [ $# -gt 0 ]; do
-	case "$1" in --event|--title|--url|--issue|--pr|--body|--file|--project|--repo) [ $# -ge 2 ] || exit 2 ;; esac
+	case "$1" in --event|--title|--url|--issue|--pr|--body|--file|--project|--repo|--dispatch) [ $# -ge 2 ] || exit 2 ;; esac
 	case "$1" in
 	--event) EVENT="$2"; shift 2 ;;
 	--title) TITLE="$2"; shift 2 ;;
@@ -41,6 +45,7 @@ while [ $# -gt 0 ]; do
 	--file) SEEN_FILE=1; FILE="$2"; shift 2 ;;
 	--project) PROJECT="$2"; shift 2 ;;
 	--repo) REPO="$2"; shift 2 ;;
+	--dispatch) DISPATCH="$2"; shift 2 ;;
 	--dry-run) DRY_RUN=1; shift ;;
 	--json) JSON=1; shift ;;
 	--check-target) CHECK_TARGET=1; shift ;;
@@ -65,6 +70,13 @@ info) LABEL="お知らせ"; ICON="ℹ️"; COLOR=10070709; ACTION=0 ;;
 	;;
 esac
 
+if [ -n "$DISPATCH" ]; then
+	if [ "$EVENT" != info ] || [[ ! "$DISPATCH" =~ ^D-[1-9][0-9]*$ ]]; then
+		echo "harness-notify: --dispatch は --event info と D-番号（例: D-3）のときだけ使えます" >&2
+		exit 2
+	fi
+fi
+
 if { [ "$JSON" = 1 ] && [ "$DRY_RUN" = 1 ]; } || { [ "$CHECK_TARGET" = 1 ] && { [ "$JSON" = 1 ] || [ "$DRY_RUN" = 1 ] || [ "$SEEN_FILE" = 1 ]; }; }; then
 	exit 2
 fi
@@ -87,6 +99,9 @@ fi
 # --- プロジェクト識別 ---------------------------------------------------------
 if [ -z "$REPO" ]; then
 	REPO="$(cfg '.repo')"
+fi
+if [ -z "$PROJECT" ]; then
+	PROJECT="${DLE_PROJECT:-}"
 fi
 if [ -z "$PROJECT" ]; then
 	PROJECT="$(cfg '.project')"
@@ -185,18 +200,32 @@ fi
 # engine は台帳に A-番号で記録してから投稿するので、返事を番号で受けられ、ボードとも揃う。
 # engine が止まっているとき（や CI の中）は、これまでどおり webhook に投稿する。
 DLE_SOCK="${DLE_SOCKET:-${DLE_HOME:-$HOME/.discord-loop-engine}/engine.sock}"
+if [ "$DRY_RUN" = 0 ] && [ -n "$DISPATCH" ] && { [ ! -S "$DLE_SOCK" ] || [ ! -x "$SCRIPT_DIR/dle" ]; }; then
+	echo "harness-notify: engine に繋がらないため $DISPATCH は台帳で閉じていません。" >&2
+fi
 if [ "$DRY_RUN" = 0 ] && [ -S "$DLE_SOCK" ] && [ -x "$SCRIPT_DIR/dle" ]; then
 	dle_args=(notify --project "$PROJECT" --event "$EVENT" --title "$TITLE" --url "$URL")
 	[ -n "$ISSUE" ] && dle_args+=(--issue "$ISSUE")
 	[ -n "$PR" ] && dle_args+=(--pr "$PR")
 	[ -n "$BODY" ] && dle_args+=(--body "$BODY")
 	[ -n "$FILE" ] && dle_args+=(--file "$FILE")
-	[ "$JSON" = 0 ] || dle_args+=(--json)
+	[ -z "$DISPATCH" ] || dle_args+=(--dispatch "$DISPATCH")
+	# --dispatch のときは結果（closed など）を読むので、--json の有無によらず dle に結果を出させる
+	if [ "$JSON" = 1 ] || [ -n "$DISPATCH" ]; then dle_args+=(--json); fi
 	set +e
 	run_child "$SCRIPT_DIR/dle" "${dle_args[@]}" >"$notify_tmp/engine.json"
 	rc=$?
 	set -e
 	if [ "$rc" = 0 ]; then
+		if [ -n "$DISPATCH" ]; then
+			dispatch_result="$(jq -r '.dispatch.result // empty' "$notify_tmp/engine.json" 2>/dev/null || true)"
+			case "$dispatch_result" in
+			closed|late-posted) ;;
+			already-closed) echo "harness-notify: $DISPATCH は完了を知らせ済みのため投稿していません。" >&2 ;;
+			unknown) echo "harness-notify: $DISPATCH を照合できませんでした（project=$PROJECT）。dispatches_list で確かめてください。" >&2 ;;
+			*) echo "harness-notify: $DISPATCH の照合結果を読めませんでした。" >&2 ;;
+			esac
+		fi
 		if [ "$JSON" = 1 ]; then
 			if ! jq -ce 'if type == "object" then . + {status:"posted",source:"engine"} else error("result") end' "$notify_tmp/engine.json"; then exit 4; fi
 		fi
@@ -207,6 +236,7 @@ if [ "$DRY_RUN" = 0 ] && [ -S "$DLE_SOCK" ] && [ -x "$SCRIPT_DIR/dle" ]; then
 		echo "harness-notify: engine 経由の投稿に失敗しました（exit $rc）。" >&2
 		exit 4
 	fi
+	[ -z "$DISPATCH" ] || echo "harness-notify: engine に繋がらないため $DISPATCH は台帳で閉じていません。" >&2
 	echo "harness-notify: engine に繋がらないため webhook で投稿します。" >&2
 fi
 

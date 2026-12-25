@@ -326,7 +326,7 @@ A の取下げは保証しません。架空回答・台帳直接編集で取り
 tick ごとに無条件でコメント・通知・A を増やしません。長い変換は呼出し側 timeout を延長します。
 SIGKILL/親の無信号終了では trap の回収保証はありません。
 
-更新時は engine・plugin・CLI・worker を揃えて再起動します。protocol は5です（後工程の報告と窓口への照合通知に対応。4以前は hello で拒否される。4では停止中の投稿の回収で、窓口へ渡す属性と窓口の扱いを足したため。3の接続元は hello で拒否される。それ以前は notify の引数と結果、worker 用の `refresh_checkpoint` を足したため。2の接続元は hello で拒否される）。既存の先頭 message_id/A 出力は互換です。
+更新時は engine・plugin・CLI・worker を揃えて再起動します。protocol は6です（窓口の依頼の記録と完了通知（`notify` の `dispatch`、`dispatches_list`・`dispatch_close`）を足したため。5以前は hello で拒否される。5では後工程の報告と窓口への照合通知に対応。4以前は hello で拒否される。4では停止中の投稿の回収で、窓口へ渡す属性と窓口の扱いを足したため。3の接続元は hello で拒否される。それ以前は notify の引数と結果、worker 用の `refresh_checkpoint` を足したため。2の接続元は hello で拒否される）。既存の先頭 message_id/A 出力は互換です。
 旧 engine の不完全 receipt を成功扱いしません（添付の content_type を返さない旧 engine では動画の添付の確認が失敗するので、揃えて再起動してください）。認証 login を変えた場合は新 login で再依頼します。
 
 | 受け入れ条件 | 自動確認 | 人の確認 |
@@ -1113,6 +1113,7 @@ RUNNER_REMOVE
 | `permissionRelay` | `false` | 許可の確認に Discord から `yes <id>` で答えられるようにする |
 | `board.enabled` | `true` | ボードのピン留め |
 | `dashboard` | 無効 / `127.0.0.1` / 4870 / `[]` | 読み取り専用の Web ダッシュボード（「Web で見る」の節）。`enabled`・`host`・`port`・`allowedHosts` |
+| `dispatch` | `overdueMinutes: 30` | 窓口の依頼（dispatch）に完了通知が出ないまま過ぎたとき、窓口へ未完了の依頼の一覧を送るまでの分数 |
 | `selfUpdate` | 無効 | マージした変更を、動いている engine に自動で反映する（[engine の可用性](docs/engine-availability.md#自動反映)）。`{ "checkout": "~/discord-loop-engine" }` のように実運用 checkout を書くと有効（`service` 既定 `dle.service`・`branch` 既定 `main`） |
 
 文脈量は Claude Code の `~/.claude/sessions/<pid>.json` と会話ログの最後の usage
@@ -1199,9 +1200,18 @@ idle 整理（上記）は worker が待機に入らないと動かない。harn
   `expected`（worker が読んだ現在の `next`）と現在値の一致を確かめる。窓口が先に書いた指示は上書きせず、一致しなければ何も書かない
 - 診断: `DLE_HOME/refresh/decisions` に `trigger: "phase"`・`thresholdTokens` つきで1機会につき1行。`trigger` の無い旧行は idle として読む。
   next・handoff の本文・hash・パス・ticket は保存しない
-- 配布: engine・plugin・CLI・worker の版を揃える必要がある（protocol 5）。更新・再起動は本人が安全な時機に行う。
+- 配布: engine・plugin・CLI・worker の版を揃える必要がある（protocol 6）。更新・再起動は本人が安全な時機に行う。
   強制だけを止めるには `worker.refresh.forceMaxTokens: 0`。idle の観測（3日）と前後7日の cache read 比較は、実装・マージを待たせない並行の運用確認
 
+
+### 依頼の完了通知
+
+窓口の `dispatch` は engine が D-番号（`dispatches.json`）で記録し、worker への本文の先頭に `窓口からの依頼（D-1・T-0001）:` と入ります。worker はマージ以外の成果（公開・タグ・調査結果など）を終えたら `harness-notify --event info --dispatch D-1 ...` を 1 回出し、engine が Discord に投稿して依頼を閉じます。
+
+- 出ないまま紐づくタスクが台帳で完了したときは、2 分後に engine が代わりに info を 1 回出します（成果がマージの依頼は、マージ完了が Discord に送れたことを確かめて投稿せずに閉じます。確かめられないまま 30 分たてば保険の info を出します）
+- 閉じないまま `dispatch.overdueMinutes`（既定 30 分）たった依頼は、窓口へ未完了の一覧（`dispatch-overdue`）を送ります。以後は同じ間隔で、一覧が変わったときだけ再送します
+- `dispatches_list`（窓口・worker）で依頼を確かめ、`dispatch_close`（窓口）で投稿せずに閉じられます
+- harness-notify のプロジェクト名は `--project` → `DLE_PROJECT`（engine の登録名）→ harness.json の `.project` → repo 名 の順に決まります
 
 ### タスクの完了と毎時の照合
 
@@ -1787,7 +1797,7 @@ SIGKILL・マシン停止後は、使用した TMPDIR の一時領域と残る�
 | DLE_HOME の兄弟配置で Bot 用 .env を祖先から外す | `test/worktrees.test.ts` W1/W2 | symlink・他の祖先の .env |
 | WT 内でも main 設定/.env、実行 cwd は WT | `tests/harness/worktrees.sh` W8、config/gate/notify | 各 notify.envFiles・秘密ファイル |
 | 信号時は trap 回収と128+nに限定 | `test/harness-gate.test.ts` G6（各信号3回） | SIGKILL、子孫、回収の遅延 |
-| engine/channel の通信形式・必須項目を維持 | `test/engine.test.ts`、PROTOCOL_VERSION=5（`test/refresh-phase.test.ts`） | plugin 更新と実 engine/worker 再起動後の確認 |
+| engine/channel の通信形式・必須項目を維持 | `test/engine.test.ts`、PROTOCOL_VERSION=6（`test/refresh-phase.test.ts`） | plugin 更新と実 engine/worker 再起動後の確認 |
 
 ### 設計品質チェックリストとレビュー
 

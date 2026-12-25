@@ -936,7 +936,7 @@ attention 属性のない旧 gate は全承認経路で再依頼が必要。依�
 engine 利用時は即時の OK、tick での再開、GitHub 上の承認、明示 PR、手動マージのいずれも、同じ ID の `task_get` を読み直す。
 後工程があれば Phase 5-4 の登録を確認する。承認は公開確認に使わない。マージ後は pending と next を保ち、
 片付け前に必要な作業場所・担当・次の確認を引き継ぐ。公開や反映が失敗したら同じ task_id に blocked と原因・再開条件・残作業を残す。
-許可された作業を終え、配布先の成果物や稼働版を確認して初めて
+許可された作業を終え、配布先の成果物や稼働版を確認して初めて、このタスクに開いた依頼（`dispatches_list`）があれば `harness-notify --event info --dispatch <D-番号> ...` を 1 回出してから（issue-loop の手順）、
 `report({task_id,postMerge:"confirmed",status:"done",note:"確認先と結果"})` を行う。Release の存在だけでは完了にしない。
 
 ### OK（`harness-inbox` の `merge-ok`、またはチャットでの OK）
@@ -1167,7 +1167,7 @@ worktree・tmux ウィンドウの片付けだけを行う。engine 利用時は
 3. **タグ push**: 同じ tick で、単純形の `harness-release {n} --tag <タグ> --attention <A-番号>` を呼ぶ（`--pr` は Phase 6 と同じ条件で付ける。承認依頼が `attention=none` なら `--attention` は付けない）。worktree の片付けより前でも後でもよい（worktree を使わない）。
    `harness-release` は PR のマージ済み・タグの形式・承認依頼に明記されたタグ・A・head・main の head がそのマージ commit であること・既存タグが無いことを照合してから push する。終了 4（照合の拒否）は理由を本文に書いて blocked にする。終了 1（環境）は 1 回だけ再実行し、だめなら blocked にする。
 4. **ビルド確認**: `gh run list --branch <タグ> --event push --json databaseId,headSha,status,conclusion,workflowName,url` で、`headSha` が push した commit の run を探し、`gh run view <id>` で結果を見る。進行中なら次の tick で再確認する（sleep で待たない）。失敗した job の再実行は `gh run rerun <id> --failed` を 1 回だけ。それでも失敗なら 6. へ進む。
-5. **公開確認**: `gh release view <タグ> --json tagName,isDraft,isPrerelease,publishedAt,url` で、draft・prerelease でなく `publishedAt` があることを確かめる。確かめたら `report({task_id, postMerge:"confirmed", status:"done", note:"<Release の URL> と run の URL"})`。タグだけ・draft・prerelease は完了にしない。
+5. **公開確認**: `gh release view <タグ> --json tagName,isDraft,isPrerelease,publishedAt,url` で、draft・prerelease でなく `publishedAt` があることを確かめる。確かめたら、このタスクに開いた依頼（`dispatches_list`）があれば、先に `harness-notify --event info --dispatch <D-番号> --title "<件名>" --url <Release の URL> --body "<何が終わったか>"` を 1 回出す（`--project` は付けない。issue-loop の手順）。そのあと `report({task_id, postMerge:"confirmed", status:"done", note:"<Release の URL> と run の URL"})`。タグだけ・draft・prerelease は完了にしない。
 6. **失敗したタグ**: タグは削除しない。同じタグを再 push しない。`harness-phase {n} blocked --comment-file ...` で、タグ・commit・失敗した run の URL・原因・選択肢を人に返す。選択肢は (a) 原因を直して新しい版・新しいタグで Phase 7 をやり直す、(b) 人がタグを削除してから同じタグで出し直す。
    タグの削除は、人が A への回答などで明示的に指示したときだけ、人が行う。worker は削除を実行しない（guard が止める）。人向けに `git push origin :refs/tags/<タグ>` の 1 行を `--comment-file` の本文に示す。本文はファイルで渡す（here-doc やコマンド置換で本文を組み立てると、guard の代替の検査が行頭の `git push …` を実コマンドとして止めるため）。
 7. **拒否されたとき**: 次節に従う。

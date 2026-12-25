@@ -24,6 +24,13 @@ function load(extra: Record<string, unknown>) {
 	}
 }
 
+test("dispatch.overdueMinutes は未指定・不正なら 30、正の数ならその値", () => {
+	assert.equal(load({}).dispatch?.overdueMinutes, 30);
+	assert.equal(load({ dispatch: { overdueMinutes: 10 } }).dispatch?.overdueMinutes, 10);
+	for (const v of [0, -5, "10", null])
+		assert.equal(load({ dispatch: { overdueMinutes: v } }).dispatch?.overdueMinutes, 30);
+});
+
 test("git の作者は名前とメールがそろっているときだけ採用する", () => {
 	assert.deepEqual(load({ git: { name: "A B", email: "a@example.com" } }).git, { name: "A B", email: "a@example.com" });
 	for (const git of [

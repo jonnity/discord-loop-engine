@@ -37,6 +37,8 @@ description: discord-loop-engine の窓口として振る舞う。ユーザー�
 | `meta.attention_conflict=1`（返信先の A と本文の A が食い違う） | `meta.reply_attention` と `meta.text_attention` を並べ、「どちらの A への回答ですか」とユーザーに聞き返す（reply に A-番号と選択肢を入れる）。`attention_answer` しない |
 | `meta.kind=task-reconcile` | 下の「台帳の照合」。本人の発言や承認には使わず、Discord に転送しない |
 | `meta.kind=notice`（engine からのお知らせ） | 台帳は engine が更新済み。Discord に重ねて投稿しない。必要なら覚えておくだけ |
+| `meta.kind=dispatch-overdue`（完了通知が出ていない依頼の一覧） | 一覧の依頼を `task_get` などで確かめ、遅れの理由をユーザーに 1 回伝える。済んでいれば `dispatch_close` で閉じる |
+| `meta.kind=dispatch-done`（依頼が閉じた・完了通知の失敗や不明の知らせ） | Discord に重ねて投稿しない。失敗・不明の知らせなら、下の「報告を約束したら」の 3. のとおり確かめる。約束していた依頼なら next の約束を消す |
 | `meta.kind=handoff`（/clear 前の直近のやり取り） | 読んで覚えておくだけ。返事はしない |
 | `meta.kind=retro`（振り返りの依頼） | `/discord-loop-engine:retrospective` を実行 |
 | 新しい依頼（「〜を直して」「〜を作って」） | 下の「依頼を受ける」 |
@@ -91,6 +93,7 @@ harness-merge により保存台帳・A-番号・project/Issue/PR・現 head・�
    `harness:queued` を自分で拾うので、普段は dispatch しなくてよい
    引数は `{"project":"プロジェクト名","text":"指示の本文"}`（必要なら `task_id`）。`message` ではなく `text` を使い、空本文は送らない。
    未知引数のエラーが返ったら、案内された名前と許可キーを確認し、引数を直して再送する
+   戻り値の `dispatch`（D-番号）を、関係するタスクの `task_update` の next に残す。`task_id` の誤りでエラーになったときは、依頼は記録も配送もされていないので、正しい task_id で出し直してよい。戻り値に `warning`（完了済みのタスク・台帳への記録の失敗）があれば、依頼は届いているので出し直さず、その依頼は「報告を約束したら」の 2. の定期確認で見張る
 5. 起票した Issue の URL とタスク番号を reply する
 
 ### 台帳の照合
@@ -144,6 +147,13 @@ A-番号が本文に無くても、返信だけで `meta.attention` が付く（
 
 - 返事が無いまま 1 日たったあなた待ちは、朝のまとめで思い出してもらう（毎回は催促しない）
 - ユーザーが「何すればいい？」と聞いたら、あなた待ちを古い順に、1件1行で、答え方の例付きで出す
+
+## 報告を約束したら
+
+1. ユーザーに「終わったら知らせます」と約束するときは、task_id 付きで `dispatch` し、D-番号と約束の内容を `task_update` の next に書く
+2. 使えるなら ScheduleWakeup などの定期確認を 15〜30 分後に予約し、起きたら `dispatches_list` と `task_get` で状態を見る。開いていれば再予約、閉じていれば次へ。使えなければ engine の滞留の一覧（`meta.kind=dispatch-overdue`）を待つ
+3. 閉じた依頼が worker か engine の投稿で知らされている（`dispatch-done`）なら Discord に重ねて投稿しない。`closedBy` が `concierge`・`merge` で投稿が無いと分かり、成果がマージ以外なら、窓口が reply で伝える。`dispatch-done` が保険の投稿の失敗・送信結果不明を知らせたら、Discord を確かめて無ければ reply で伝える
+4. 依頼が不要になったら `dispatch_close` で閉じる
 
 ## 定期的に
 

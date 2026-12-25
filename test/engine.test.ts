@@ -453,6 +453,7 @@ test("worker がいない間の指示は、繋がった時に届く", async () =
 		await until(() => engine.sessions.has("concierge"));
 		const r = await c.tool("dispatch", { project: "kishimen-tool", text: "#15 を先に" });
 		assert.match(r.text, /queued/);
+		assert.equal(JSON.parse(r.text).dispatch, "D-1");
 		w = startChannel(home, { DLE_ROLE: "worker", DLE_PROJECT: "kishimen-tool" });
 		const ev = await w.event((p) => (p.meta as Record<string, string>).from === "concierge");
 		assert.match(ev.content, /#15 を先に/);
@@ -529,6 +530,7 @@ test("harness-notify は engine が動いていれば webhook ではなく engin
 						DLE_HOME: home,
 						DLE_SOCKET: path.join(home, "engine.sock"),
 						DISCORD_WEBHOOK_URL: "",
+						DLE_PROJECT: "",
 					},
 				},
 				(err, _o, stderr) =>
@@ -1490,12 +1492,12 @@ test("公開 schema: 全ツールの引数・役割を共有し、CLI 専用ツ�
 		{
 			env: { DLE_ROLE: "concierge" },
 			names:
-				"reply tasks_list task_get task_create task_update attention_list attention_answer dispatch board_show projects_list project_add profile_get project_mode project_set_active learning_add rules_get learnings_list learnings_promote rules_set retro_done",
+				"reply tasks_list task_get task_create task_update attention_list attention_answer dispatch dispatches_list dispatch_close board_show projects_list project_add profile_get project_mode project_set_active learning_add rules_get learnings_list learnings_promote rules_set retro_done",
 		},
 		{
 			env: { DLE_ROLE: "worker", DLE_PROJECT: "worker" },
 			names:
-				"tasks_list task_get attention_list board_show profile_propose profile_template profile_get profile_activate report learning_add rules_get refresh_checkpoint",
+				"tasks_list task_get attention_list board_show profile_propose profile_template profile_get profile_activate report learning_add rules_get refresh_checkpoint dispatches_list",
 		},
 		{ env: {}, names: "" },
 	];
@@ -1565,18 +1567,19 @@ test("互換性: 正常な配信・追加5項目・project優先順位・JSON pr
 		await until(() => engine.sessions.has("concierge") && engine.sessions.has("live"));
 		const sent = await c.tool("dispatch", { project: "live", text: "#10 を先に\n日本語", task_id: task.id });
 		assert.equal(sent.isError, false, sent.text);
-		assert.deepEqual(JSON.parse(sent.text), { delivery: "sent" });
+		assert.deepEqual(JSON.parse(sent.text), { delivery: "sent", dispatch: "D-1" });
 		const event = await w.event((p) => (p.meta as Record<string, string>).from === "concierge");
-		assert.equal(event.content, `窓口からの依頼（${task.id}）:\n#10 を先に\n日本語`);
-		assert.deepEqual(event.meta, { from: "concierge", task: task.id });
-		const queued = await c.tool("dispatch", { project: "stopped", text: "停止中の指示", task_id: task.id });
+		assert.equal(event.content, `窓口からの依頼（D-1・${task.id}）:\n#10 を先に\n日本語`);
+		assert.deepEqual(event.meta, { from: "concierge", dispatch: "D-1", task: task.id });
+		const stoppedTask = engine.ledger.createTask({ project: "stopped", title: "停止中の作業", next: "続き" });
+		const queued = await c.tool("dispatch", { project: "stopped", text: "停止中の指示", task_id: stoppedTask.id });
 		assert.equal(queued.isError, false, queued.text);
-		assert.deepEqual(JSON.parse(queued.text), { delivery: "queued" });
+		assert.deepEqual(JSON.parse(queued.text), { delivery: "queued", dispatch: "D-2" });
 		const { at, ...outbox } = JSON.parse(readFileSync(path.join(home, "outbox", "stopped.jsonl"), "utf8"));
 		assert.equal(typeof at, "string");
 		assert.deepEqual(outbox, {
-			content: `窓口からの依頼（${task.id}）:\n停止中の指示`,
-			meta: { from: "concierge", task: task.id },
+			content: `窓口からの依頼（D-2・${stoppedTask.id}）:\n停止中の指示`,
+			meta: { from: "concierge", dispatch: "D-2", task: stoppedTask.id },
 		});
 		engine.ledger.updateTask(task.id, { waiting: "確認" });
 		assert.equal(
