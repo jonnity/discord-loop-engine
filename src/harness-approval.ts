@@ -45,6 +45,8 @@ interface ApprovalInput {
 	labels: string[];
 	labelEvents?: unknown[];
 	prUrl: string;
+	/** false のとき awaiting-merge ラベルを要求しない。マージ後はラベルが外れるので、harness-release が使う */
+	requireAwaitingLabel?: boolean;
 }
 // 本人が投稿した最新の承認依頼コメント（完成・未完了のどちらも）。
 function latestRequest(comments: unknown[], login: string, issue: string) {
@@ -81,7 +83,7 @@ export function evaluateApproval(p: ApprovalInput) {
 		Date.parse(latest.created_at) <= Date.parse(latest.updated_at) &&
 		match &&
 		match[1] === p.issue &&
-		p.labels.includes("harness:awaiting-merge")
+		(p.requireAwaitingLabel === false || p.labels.includes("harness:awaiting-merge"))
 	) {
 		if (match[2] !== p.head) status = "stale-notify";
 		else {
@@ -159,7 +161,9 @@ export function evaluateApproval(p: ApprovalInput) {
 		gate,
 		url,
 		verdict,
-		...(!p.labels.includes("harness:awaiting-merge") ? { requestInactive: true } : {}),
+		...(p.requireAwaitingLabel !== false && !p.labels.includes("harness:awaiting-merge")
+			? { requestInactive: true }
+			: {}),
 		...(pending ? { requestState: "pending" as const } : {}),
 	};
 }
@@ -230,28 +234,21 @@ export function run(
 	});
 }
 export const gh = (...args: string[]) => run("gh", args);
-export async function loadApproval(issue: string, pr: string, tolerateOwners = false) {
+async function ghPages(endpoint: string) {
+	const raw: unknown = JSON.parse(await gh("api", "--paginate", "--slurp", endpoint));
+	if (!Array.isArray(raw) || raw.some((p) => !Array.isArray(p))) throw Error("ページ応答が不正です");
+	return raw.flat();
+}
+export async function loadRepoLogin() {
 	const repo = await gh("repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner");
 	const login = await gh("api", "user", "--jq", ".login");
 	if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo) || !login) throw Error("repo/login が不正です");
-	const labelsRaw: unknown = JSON.parse(await gh("issue", "view", issue, "--json", "labels"));
-	const labels = object(labelsRaw).labels;
-	if (!Array.isArray(labels) || labels.some((l) => typeof object(l).name !== "string"))
-		throw Error("labels が不正です");
-	const prData = object(JSON.parse(await gh("pr", "view", pr, "--json", "headRefOid,url")));
-	if (
-		typeof prData.headRefOid !== "string" ||
-		!/^[a-f0-9]{40}$/.test(prData.headRefOid) ||
-		typeof prData.url !== "string"
-	)
-		throw Error("PR が不正です");
-	const pages = async (endpoint: string) => {
-		const raw: unknown = JSON.parse(await gh("api", "--paginate", "--slurp", endpoint));
-		if (!Array.isArray(raw) || raw.some((p) => !Array.isArray(p))) throw Error("ページ応答が不正です");
-		return raw.flat();
-	};
-	const comments = await pages(`repos/${repo}/issues/${pr}/comments`),
-		reviews = await pages(`repos/${repo}/pulls/${pr}/reviews`);
+	return { repo, login };
+}
+// PR のコメント・レビューと owners。loadApproval と harness-release が同じ読み方を使う。
+export async function loadPrDiscussion(repo: string, pr: string, tolerateOwners = false) {
+	const comments = await ghPages(`repos/${repo}/issues/${pr}/comments`),
+		reviews = await ghPages(`repos/${repo}/pulls/${pr}/reviews`);
 	const cfg = path.resolve(import.meta.dirname, "../bin/harness-config");
 	let owners: string[] = [];
 	let ownersUnavailable = false;
@@ -266,6 +263,22 @@ export async function loadApproval(issue: string, pr: string, tolerateOwners = f
 		if (!tolerateOwners) throw Error("owners が不正です");
 		ownersUnavailable = true;
 	}
+	return { comments, reviews, owners, ownersUnavailable };
+}
+export async function loadApproval(issue: string, pr: string, tolerateOwners = false) {
+	const { repo, login } = await loadRepoLogin();
+	const labelsRaw: unknown = JSON.parse(await gh("issue", "view", issue, "--json", "labels"));
+	const labels = object(labelsRaw).labels;
+	if (!Array.isArray(labels) || labels.some((l) => typeof object(l).name !== "string"))
+		throw Error("labels が不正です");
+	const prData = object(JSON.parse(await gh("pr", "view", pr, "--json", "headRefOid,url")));
+	if (
+		typeof prData.headRefOid !== "string" ||
+		!/^[a-f0-9]{40}$/.test(prData.headRefOid) ||
+		typeof prData.url !== "string"
+	)
+		throw Error("PR が不正です");
+	const { comments, reviews, owners, ownersUnavailable } = await loadPrDiscussion(repo, pr, tolerateOwners);
 	const result = evaluateApproval({
 		issue,
 		head: prData.headRefOid,
@@ -275,7 +288,7 @@ export async function loadApproval(issue: string, pr: string, tolerateOwners = f
 		reviews,
 		labels: labels.map((l) => String(object(l).name)),
 		labelEvents: labels.some((l) => object(l).name === "harness:merge-ok")
-			? await pages(`repos/${repo}/issues/${issue}/events`)
+			? await ghPages(`repos/${repo}/issues/${issue}/events`)
 			: [],
 		prUrl: prData.url,
 	});

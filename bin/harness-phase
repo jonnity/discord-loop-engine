@@ -10,6 +10,7 @@
 #   harness-phase <issue> <phase> [--comment-file F | --comment TEXT] [--pr N] [--file F]
 #                 [--summary TEXT] [--notify]
 #   harness-phase <issue> awaiting-merge --pr N --adopt-pending A-n
+#   harness-phase <issue> awaiting-merge --pr N --comment-file F --release-tag <タグ>
 #
 # phase:
 #   queued | interview | designing | spec-review | implementing | impl-review | awaiting-merge | blocked | done
@@ -22,6 +23,10 @@
 #
 # --adopt-pending: 動画の添付の確認に失敗して未完了のままの承認依頼を、本人が Discord で OK 済みの同じ A で完了にする
 #   （本文・--file などとは併用しない。照合は未了と本文に明記される。merge の判定は harness-merge が従来どおり行う）。
+#
+# --release-tag: release.tagPattern を宣言したプロジェクトで、この PR のマージ後にタグを push して公開することを、
+#   承認依頼の本文と Discord の要約に固定の 1 行で明記する（その OK がタグ push の承認を兼ねる。push は harness-release）。
+#   未宣言・不正な宣言・パターンに一致しないタグ・既存のタグ・awaiting-merge 以外では、何も投稿せず終了する。
 #
 # --summary は Discord embed に出す短い要約（省略時はコメント冒頭 300 文字）。
 
@@ -62,9 +67,9 @@ if [ -z "$ISSUE" ] || [ -z "$PHASE" ]; then
 fi
 shift 2
 
-COMMENT="" COMMENT_FILE="" PR="" FILE="" SUMMARY="" NOTIFY=0 ADOPT=""
+COMMENT="" COMMENT_FILE="" PR="" FILE="" SUMMARY="" NOTIFY=0 ADOPT="" RELEASE_TAG=""
 while [ $# -gt 0 ]; do
-	case "$1" in --comment|--comment-file|--pr|--file|--summary|--adopt-pending) [ $# -ge 2 ] || exit 2 ;; esac
+	case "$1" in --comment|--comment-file|--pr|--file|--summary|--adopt-pending|--release-tag) [ $# -ge 2 ] || exit 2 ;; esac
 	case "$1" in
 	--comment) COMMENT="$2"; shift 2 ;;
 	--comment-file) COMMENT_FILE="$2"; shift 2 ;;
@@ -72,6 +77,7 @@ while [ $# -gt 0 ]; do
 	--file) FILE="$2"; shift 2 ;;
 	--summary) SUMMARY="$2"; shift 2 ;;
 	--adopt-pending) ADOPT="$2"; shift 2 ;;
+	--release-tag) RELEASE_TAG="$2"; shift 2 ;;
 	--notify) NOTIFY=1; shift ;;
 	*)
 		echo "harness-phase: 不明な引数 $1" >&2
@@ -133,6 +139,45 @@ fi
 if [ "$PHASE" = awaiting-merge ] && { [[ "$COMMENT" = *'<!-- harness:'* ]] || [[ "$SUMMARY" = *'<!-- harness:'* ]]; }; then
 	echo 'harness-phase: 本文と要約に harness marker は使えません' >&2
 	exit 2
+fi
+# リリース用タグの明記（#126）。未宣言のプロジェクトでは --release-tag も本文の検査も何もしない（従来と同じ）
+RELEASE_LINE=""
+if [ -n "$RELEASE_TAG" ]; then
+	if [ "$PHASE" != awaiting-merge ] || [ -n "$ADOPT" ]; then
+		echo "harness-phase: --release-tag は awaiting-merge の承認依頼だけで使います（--adopt-pending とは併用できません）" >&2
+		exit 2
+	fi
+fi
+if [ "$PHASE" = awaiting-merge ] && [ -z "$ADOPT" ]; then
+	release_pattern="$("$SCRIPT_DIR/harness-config" '.release.tagPattern | strings' 2>/dev/null || true)"
+	if [ -n "$RELEASE_TAG" ]; then
+		if [ -z "$release_pattern" ]; then
+			echo "harness-phase: release.tagPattern が宣言されていないため --release-tag は使えません。何も投稿していません" >&2
+			exit 2
+		fi
+		if ! node "$SCRIPT_DIR/../src/release.ts" check-tag "$release_pattern" "$RELEASE_TAG" 2>/dev/null; then
+			echo "harness-phase: tagPattern の宣言が不正か、タグ「$RELEASE_TAG」が tagPattern に一致しません。何も投稿していません" >&2
+			exit 2
+		fi
+		if ! git check-ref-format "refs/tags/$RELEASE_TAG"; then
+			echo "harness-phase: タグ名「$RELEASE_TAG」は git の ref 名として不正です。何も投稿していません" >&2
+			exit 2
+		fi
+		release_root="$("$SCRIPT_DIR/harness-config" --root)"
+		if ! remote_tags="$(git -C "$release_root" ls-remote --tags origin "refs/tags/$RELEASE_TAG" 2>/dev/null)"; then
+			echo "harness-phase: リモートのタグを確認できないため、何も投稿していません" >&2
+			exit 1
+		fi
+		if [ -n "$remote_tags" ]; then
+			echo "harness-phase: タグ「$RELEASE_TAG」は既にリモートにあります。何も投稿していません" >&2
+			exit 1
+		fi
+		RELEASE_LINE="$(node "$SCRIPT_DIR/../src/release.ts" release-line "$RELEASE_TAG")" || exit 1
+	elif [ -n "$release_pattern" ] && node "$SCRIPT_DIR/../src/release.ts" check-pattern "$release_pattern" >/dev/null 2>&1 && printf '%s\n%s\n' "$COMMENT" "$SUMMARY" | grep -q '^リリース: マージ後にタグ '; then
+		# 宣言したプロジェクトでは、フラグ無しの手書きのリリース行（偽装）を通さない
+		echo "harness-phase: 本文と要約にリリース行は書けません。--release-tag を使ってください" >&2
+		exit 2
+	fi
 fi
 [[ "$ISSUE" =~ ^[1-9][0-9]*$ ]] || exit 2
 if [ "$PHASE" = awaiting-merge ]; then [[ "$PR" =~ ^[1-9][0-9]*$ ]] || exit 2; fi
@@ -278,6 +323,15 @@ if [ "$PHASE" = awaiting-merge ] && [ -n "$FILE" ]; then
 		|| video_error "最終動画が添付上限を超えています。短い録画を用意してください"
 	location="動画: この通知の Discord メッセージに添付（ファイル名 demo-$ISSUE-h264.mp4）。長文で分かれる場合は最後の投稿にあります。"
 	SUMMARY="$(jq -nr --arg text "$SUMMARY" --arg location "$location" --argjson max "$SUMMARY_MAX" '$text[0:($max - ($location | length) - 2)] + "\n\n" + $location')"
+fi
+if [ -n "$RELEASE_LINE" ]; then
+	# 本文と Discord の要約の両方の末尾に、同じ固定の行を足す（人が見た本文にタグがあったことを後で照合できるように）
+	COMMENT="$COMMENT
+
+$RELEASE_LINE"
+	SUMMARY="$SUMMARY
+
+$RELEASE_LINE"
 fi
 if [ "$PHASE" = awaiting-merge ]; then
 	# harness-request がラベルを付け替える前に1回だけ読む（読めなければ from_phase を付けないだけ）

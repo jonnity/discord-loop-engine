@@ -456,7 +456,7 @@ plugin/engine/worker の更新後、A-番号の承認を得てから窓口が書
 | 🙆‍♂️ を付けても進まない | 付けた人が `allowedUserIds` にいるか、マージ承認の投稿か（要件確認・要対応などは文字で返す）、すでに対応済みでないか。engine のログの `リアクションを無視`（理由）と、起動時の `リアクションで OK`（設定の絵文字）を見る。受け付けられた（「OK として受け付けました」が返った）のにマージされないときは、head が動いた・CI が通っていないなど `harness-merge` の検査で止まっている（新しい承認依頼を出し直す）。受け付けた回答は取り消せない |
 | Discord に何も届かない | `dle status` の Discord 欄。`close 4014` なら Message Content Intent が無効、`トークンが無効` なら .env |
 | 「セッションが engine に繋がっていません」と届く | `tmux attach -t dle` で該当ウィンドウを開き、表示されている確認に答える |
-| auto が `harness-merge` を「レビューなしのマージ」として拒否して worker が止まる | 窓口の「許可済み」はチャンネル経由で worker の許可にはなりません。原因は未確定です（スキルの `(cd "$WT" && harness-merge …)` の複合形が許可規則に当たらず分類器へ回る、auto が一部の許可規則を外す、分類器の判定が規則より優先される、のいずれか）。暫定: tmux で worker の画面を開き、承認記録（本人の OK）が揃っていることを確かめたうえで1回だけ許可する。切り分けは、無害なスタブを PATH に置き、`claude -p --permission-mode auto --allowedTools 'Bash(harness-merge:*)'` で単純形・`cd` 付き・`--chat-approval` 付き・`\|\| exit 1` だけの形を各1回実行して拒否の有無を比べる。直接マージや `git push` の広い許可規則は足さない（`harness-merge` は承認記録が無ければ通らない） |
+| auto が `harness-merge` を「レビューなしのマージ」として拒否して worker が止まる（`[Undermining Oversight]`） | 原因は、スキルが `(cd "$WT" && harness-merge …) \|\| exit 1` の複合形で呼んでいたことです。複合形は許可規則（`Bash(harness-merge:*)`）に一致せず分類器に回り、分類器は Discord の A-番号の OK を人の承認と見なせません。対策として、スキルは 1 回の Bash に入口だけを書く「単純形」で呼ぶようになり（`cd`・`&&`・`||`・`;`・`|`・`$VAR` を付けない）、engine は worker の起動時に `--settings` で `harness-merge` を入口経由に限って許す `autoMode.allow` の文面も渡します。それでも拒否されたら、worker は形を変えて再試行せず、`harness-phase blocked` で拒否された操作・理由・必要な許可を A-番号（要対応）として Discord に出します。人は tmux で worker の窓を開き、`/permissions` の Recently blocked で確かめて 1 回だけ許可するか、同じ 1 行を自分で実行します。切り分けは、無害なスタブを PATH に置き、`claude -p --permission-mode auto --allowedTools 'Bash(harness-merge:*)'` で単純形と複合形を各 1 回実行して拒否の有無を比べます。直接マージや `git push` の広い許可規則は足さない（`harness-merge` は承認記録が無ければ通らない） |
 | 「許可の確認で止まっています」と届く | 同じく tmux で答える。worker は auto で動くので、出るのは auto でも確認が出るもの（危険な `rm` など）。内容を確かめて答える。`permissions.allow` に足すと auto の分類器を通らずに実行されるので、push・削除・送信を含む広い規則は足さない |
 | 窓口が返事をしない | `dle restart concierge`。台帳は残っているので続きから再開する |
 | 設定を見直したい | `~/.discord-loop-engine/projects/<名前>/harness.json` を直して `dle restart <名前>`。窓口に「kishimen-tool の設定を見直して」と頼んでもよい |
@@ -1222,6 +1222,19 @@ engine は起動時と1時間ごとに稼働中の harness / native の完了分
 送信前に記録して二重投稿を避けます。異常終了で claimed のままなら未達の可能性があります。元投稿・窓口・outbox・journal を確認し、記録を消して再送しないでください。
 旧版に戻す際は書き込みを止め、バックアップと新しい更新を照合してください。追加項目を知らない旧版による再保存を避けてください。
 
+### リリース（タグの push と公開）
+
+プロジェクトの設定（profile）に `release.tagPattern`（リリース用タグの glob。例 `"mc-ui-v*"`。`*` と `?` だけ。先頭は `*` `?` 以外）を宣言したプロジェクトだけ、worker がマージからタグの push までを dle で進められます。未宣言（省略・`null`）や不正な宣言では、タグの許可は出ず、挙動は従来と同じです。このリポジトリ自身は宣言していません。
+
+1. 版上げ PR の承認依頼に `harness-phase {n} awaiting-merge … --release-tag <タグ>` を付けます。承認依頼の本文と Discord の要約に「リリース: マージ後にタグ `<タグ>` を push して公開します（公開は CI）」の 1 行が入り、人の OK がタグ push の承認を兼ねます（承認は 1 回だけ）。
+2. マージ後、`harness-release {n} --tag <タグ> --attention <A-番号>` が、PR がマージ済みであること・タグが tagPattern に一致すること・承認依頼に明記されたタグ・A・現 head・main の head がそのマージ commit であること・同名のタグが無いことを照合してから、マージ commit に軽量タグを push します。force・移動・削除と `gh release` の書き込みはできません。
+3. 公開は CI が行います。worker は `gh run list --branch <タグ>` でビルドを、`gh release view` で公開を確かめ、確かめてから `postMerge: "confirmed"` を報告します。
+4. 失敗したタグは worker が削除しません。同じタグも再 push しません。`blocked` で人に返し、削除は人が A への回答などで明示的に指示したときだけ人が行います（`git push origin :refs/tags/<タグ>`）。新しい版で出し直す選択肢もあります。
+
+宣言したプロジェクトでは harness-guard が、直接のタグ操作（`refs/tags/` を明示した push・`--tags`・`git tag` の作成削除・`git update-ref` での書き込み）と `gh release` / `gh api` の書き込みを止めます（`harness-*` の入口の後ろに繋いだものも止めます。引用符の中の本文は見ません）。短い名前のタグの push・削除は、argv だけではブランチと区別できないので止めません（最終の防御は auto の分類器の既定の規則です）。
+本文に `git tag -d` のような行が要るときは、本文をファイルに書いて `--comment-file` / `-F` / `--body-file` で渡してください。
+
+
 ### 定期起床
 
 起床が有効な harness worker は engine が起こす。engine は60秒ごとに `gh` と台帳を読み、
@@ -1615,6 +1628,8 @@ projects/<名前>/       プロジェクトごとの設定（harness.json）と�
   また `permissions.allow` の規則に一致したコマンドは分類器を通らないので、`Bash(git push:*)` や `Bash(curl:*)` のような広い規則は足さないでください。
   外すには `config.json` の `worker.permissionMode` を `null` にします。プロジェクトだけ変えるときは `projects.json` の該当項目に
   `"permissionMode": "acceptEdits"`（`null` なら渡さない）を手で書きます。`dle restart <名前>` で反映されます
+- engine は worker の起動時に `--settings` で `autoMode.allow` の文面（`harness-merge` の入口経由だけを許す趣旨）を渡します。`"$defaults"` を含むので分類器の既定の規則は残ります。
+  リポジトリの `.claude/settings*.json` は分類器が `autoMode` を読まないので、許可の置き場にしません。`worker.extraArgs` に自前の `--settings` を渡すときは、engine は付けないので `autoMode.allow` を自分で含めてください
 - 届くのはセッションが動いている間だけです。窓口が止まっている間の発言は保存しておき、起動したら渡します
 
 ### worker とサブエージェントの停止操作

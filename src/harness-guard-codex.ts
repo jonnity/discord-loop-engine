@@ -1,6 +1,8 @@
 import { realpathSync } from "node:fs";
 
-type Word = { kind: "literal"; text: string; quoted: boolean } | { kind: "opaque"; single: boolean; prefix: string };
+export type Word =
+	| { kind: "literal"; text: string; quoted: boolean }
+	| { kind: "opaque"; single: boolean; prefix: string };
 type HereDoc = { delimiter: string; stripTabs: boolean; quoted: boolean };
 type Result = "bypass" | "direct-exec" | "tmux-codex" | "pass" | "unknown";
 
@@ -163,7 +165,7 @@ function skipHereDocs(input: string, start: number, docs: HereDoc[]): number | u
 	return index;
 }
 
-function parseCommands(input: string): Word[][] | undefined {
+export function parseCommands(input: string): Word[][] | undefined {
 	const commands: Word[][] = [];
 	const hereDocs: HereDoc[] = [];
 	let argv: Word[] = [];

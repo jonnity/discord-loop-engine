@@ -23,7 +23,8 @@ import {
 	run,
 	sessionTargets,
 } from "../src/projects.ts";
-import { Supervisor } from "../src/supervisor.ts";
+import { MERGE_AUTO_MODE_ALLOW, releaseAutoModeAllow, workerSettingsJson } from "../src/release.ts";
+import { Supervisor, shq } from "../src/supervisor.ts";
 import { waitForContent } from "./wait-file.ts";
 
 test("origin の URL から owner/repo を読む", () => {
@@ -651,6 +652,8 @@ const MAIN_EXTRA_N =
 const MAIN_EXTRA_EQ_N =
 	"env DLE_MODELS='{\"values\":{\"window\":\"sonnet\",\"tick\":\"sonnet\",\"spec\":\"opus\",\"review\":\"opus\"},\"sources\":{\"window\":\"legacy\",\"tick\":\"default\",\"spec\":\"default\",\"review\":\"default\"},\"warnings\":[]}' DLE_HOME=<HOME> DLE_CONFIG_HOME=<HOME> DLE_SOCKET=<HOME>/engine.sock DLE_MODEL_PROFILE='' DLE_ROLE=worker DLE_PROJECT=n DLE_LOOP=native claude --model sonnet --dangerously-load-development-channels plugin:discord-loop-engine@discord-loop-engine --allowedTools mcp__plugin_discord-loop-engine_dle 'Bash(ls:*)' 'Bash(cat:*)' 'Bash(head:*)' 'Bash(tail:*)' 'Bash(wc:*)' 'Bash(find:*)' 'Bash(grep:*)' 'Bash(rg:*)' 'Bash(jq:*)' 'Bash(git status:*)' 'Bash(git log:*)' 'Bash(git diff:*)' 'Bash(git show:*)' 'Bash(git branch:*)' 'Bash(git rev-parse:*)' 'Bash(gh issue view:*)' 'Bash(gh issue list:*)' 'Bash(gh pr view:*)' 'Bash(gh pr list:*)' 'Bash(gh pr checks:*)' 'Bash(gh run list:*)' 'Bash(gh run view:*)' --permission-mode=plan";
 
+const SETTINGS_PIECE = ` --settings ${shq(workerSettingsJson("h", { state: "undeclared" }))}`;
+
 function pmTargets(
 	workerExtra: { permissionMode?: Config["worker"]["permissionMode"]; extraArgs?: string[] },
 	overrides: Partial<Project> = {},
@@ -677,8 +680,9 @@ function pmTargets(
 			{ ...base, name: "h", path: "/w/h", mode: "harness", ...(only === "h" ? overrides : {}) },
 			{ ...base, name: "n", path: "/w/n", mode: "native", initialPrompt: "/x", ...(only === "n" ? overrides : {}) },
 		];
+		// --settings の 1 組は #126 で足したもの。取り除けば origin/main の起動コマンドと完全に一致する（OFF の同一性）
 		const norm = (t: { command: string; startupError?: string }) => ({
-			command: t.command.split(home).join("<HOME>"),
+			command: t.command.split(home).join("<HOME>").replace(SETTINGS_PIECE, ""),
 			startupError: t.startupError,
 		});
 		const [c, h, n] = sessionTargets(cfg, projects, new Ledger(home)).map(norm);
@@ -843,5 +847,81 @@ test("仕事起床の marker は wake が有効な harness worker だけに渡�
 		}
 	} finally {
 		rmSync(home, { recursive: true, force: true });
+	}
+});
+
+// ---- #126: --settings（autoMode.allow）と、タグの宣言に応じた許可 ----
+function releaseTargets(profile: Record<string, unknown> | null, extraArgs: string[] = []) {
+	const home = mkdtempSync(path.join(os.tmpdir(), "dle-rel-"));
+	try {
+		const repo = mkdtempSync(path.join(os.tmpdir(), "dle-rel-repo-"));
+		mkdirSync(path.join(repo, ".claude"), { recursive: true });
+		writeFileSync(path.join(repo, ".claude", "harness.json"), JSON.stringify(profile ?? {}));
+		const cfg = {
+			home,
+			socketPath: `${home}/engine.sock`,
+			claudeBin: "claude",
+			concierge: { model: "sonnet", extraArgs: [], allowedTools: [], refresh: { enabled: false } },
+			worker: {
+				model: null,
+				extraArgs,
+				wake: { enabled: false },
+				refresh: { enabled: false },
+				initialPrompt: "/discord-loop-engine:issue-loop",
+			},
+		} as unknown as Config;
+		const base = { repo: "x/y", active: true, addedAt: "" };
+		const projects: Project[] = [
+			{ ...base, name: "h", path: repo, mode: "harness" },
+			{ ...base, name: "n", path: repo, mode: "native", initialPrompt: "/x" },
+		];
+		const ledger = new Ledger(home);
+		const [, h, n] = sessionTargets(cfg, projects, ledger);
+		rmSync(repo, { recursive: true, force: true });
+		return { h: h?.command ?? "", n: n?.command ?? "" };
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+	}
+}
+
+test("#126: harness の worker に --settings が --permission-mode の後・--allowedTools の前で入り、native には入らない", () => {
+	const t = releaseTargets({ project: "h" });
+	const json = workerSettingsJson("h", { state: "undeclared" });
+	assert.deepEqual(JSON.parse(json).autoMode.allow, ["$defaults", MERGE_AUTO_MODE_ALLOW]);
+	const piece = ` --permission-mode auto --settings ${shq(json)} --dangerously-load-development-channels `;
+	assert.ok(t.h.includes(piece), t.h);
+	assert.ok(t.h.indexOf("--settings") < t.h.indexOf("--allowedTools"));
+	assert.doesNotMatch(t.n, /--settings/);
+});
+
+test("#126: OFF（未宣言・null・不正）はタグの文面・harness-release・gh release が起動コマンドのどこにも出ない", () => {
+	for (const release of [
+		undefined,
+		null,
+		{},
+		{ tagPattern: null },
+		{ tagPattern: "*" },
+		{ tagPattern: "" },
+		{ tagPattern: 7 },
+	]) {
+		const t = releaseTargets({ project: "h", ...(release === undefined ? {} : { release }) });
+		assert.doesNotMatch(t.h, /harness-release|gh release|release entry point/);
+		assert.equal(t.h.replace(SETTINGS_PIECE, "").includes("--settings"), false);
+	}
+});
+
+test("#126: tagPattern を宣言したプロジェクトだけ harness-release と gh release の読取りが許可され、タグの文面が出る", () => {
+	const t = releaseTargets({ project: "h", release: { tagPattern: "mc-ui-v*" } });
+	for (const rule of ["'Bash(harness-release:*)'", "'Bash(gh release view:*)'", "'Bash(gh release list:*)'"])
+		assert.ok(t.h.includes(rule), rule);
+	assert.ok(t.h.includes(releaseAutoModeAllow("h", "mc-ui-v*").slice(0, 80)));
+	assert.doesNotMatch(t.h, /gh release (create|delete|edit)/);
+	assert.doesNotMatch(t.n, /harness-release|gh release|--settings/);
+});
+
+test("#126: worker.extraArgs に --settings があれば engine は付けない", () => {
+	for (const extra of [["--settings", "/x.json"], ["--settings=/x.json"]]) {
+		const t = releaseTargets({ project: "h" }, extra);
+		assert.equal(t.h.split("--settings").length - 1, 1, t.h.slice(0, 400));
 	}
 });

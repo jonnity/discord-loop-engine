@@ -345,7 +345,11 @@ if [ "$required_rc" = 0 ] && [ -n "$required" ]; then
 	fi
 fi
 
-if ! "$SCRIPT_DIR/harness-hook" beforeMerge --issue "$ISSUE" --pr "$PR"; then
+# 呼び出し側が cd せずに単純形で呼べるよう、worktree があればそこで実行する（無ければ cwd のまま）
+hook_dir="$PWD"
+worktree_dir="$(cfg --worktree "$ISSUE")"
+if [ -n "$worktree_dir" ] && [ -d "$worktree_dir" ]; then hook_dir="$worktree_dir"; fi
+if ! "$SCRIPT_DIR/harness-hook" beforeMerge --issue "$ISSUE" --pr "$PR" --dir "$hook_dir"; then
 	reject before-merge-failed || true
 	echo "harness-merge: hooks.beforeMerge が通らないためマージしません" >&2
 	exit 1

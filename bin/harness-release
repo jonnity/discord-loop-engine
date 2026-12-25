@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+#
+# harness-release — マージ済みの版上げ PR のマージ commit に、承認依頼に明記されたタグだけを push する入口。
+#
+# 公開（GitHub Release）は CI が行う。この入口は gh release を書かない。タグの force・移動・削除もしない。
+# 照合（どれかが崩れたら push しない）:
+#   - profile の release.tagPattern が宣言されていて、タグがそれに一致し、git の ref 名として正しい
+#   - PR がマージ済みで、base が baseBranch、fork ではない
+#   - 承認依頼（gate）の本文にそのタグを書いた固定行がちょうど 1 行あり、gate の head が PR の最終 head と一致する
+#   - gate に A がある場合は --attention が一致し、A が人の OK で、A の要約（人が Discord で見た本文）にも同じ行がある
+#     （A が無い場合は PR 上の OK / Approve）。承認の後に依頼の本文が書き換えられていない
+#   - リモートの main の head がそのマージ commit である（マージ後に main が進んでいたら push しない）
+#   - リモートに同名のタグが無い（同じ commit を指していれば何もせず成功。別の commit なら拒否）
+#
+# 使い方: harness-release <issue> --tag <tag> [--pr <PR番号>] [--attention A-<n>]
+#   --pr: head が branchPrefix+<issue> でない PR（harness-merge の --pr と同じ意味）。省略時はマージ済みの PR を探す。
+#   --attention: 承認依頼の gate に A が記録されている場合は必須。gate が attention=none の場合は付けない。
+#
+# 終了コード: 0 = push 済み・既に同じ commit にある / 1 = 読取り・fetch・push・確認の失敗（環境） /
+#   2 = 引数不正 / 3 = tagPattern の宣言なし・不正 / 4 = 照合の拒否
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cfg() { "$SCRIPT_DIR/harness-config" "$@" 2>/dev/null || true; }
+
+refuse() {
+	local code="$1" reason="$2" hint="$3"
+	echo "harness-release: $reason。push しません。$hint" >&2
+	exit "$code"
+}
+fail() {
+	echo "harness-release: $1" >&2
+	exit 1
+}
+
+ISSUE="${1:-}"
+[ $# -ge 1 ] || exit 2
+shift
+TAG="" PR_ARG="" ATTENTION="" seen_tag=0 seen_pr=0 seen_attention=0
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--tag) [ "$seen_tag" = 0 ] && [ $# -ge 2 ] || exit 2; TAG="$2"; seen_tag=1; shift 2 ;;
+	--pr) [ "$seen_pr" = 0 ] && [ $# -ge 2 ] || exit 2; PR_ARG="$2"; seen_pr=1; shift 2 ;;
+	--attention) [ "$seen_attention" = 0 ] && [ $# -ge 2 ] || exit 2; ATTENTION="$2"; seen_attention=1; shift 2 ;;
+	*) exit 2 ;;
+	esac
+done
+[[ "$ISSUE" =~ ^[1-9][0-9]*$ ]] || exit 2
+[ -n "$TAG" ] && [ "${#TAG}" -le 255 ] || exit 2
+[ -z "$PR_ARG" ] || [[ "$PR_ARG" =~ ^[1-9][0-9]*$ ]] || exit 2
+[ -z "$ATTENTION" ] || [[ "$ATTENTION" =~ ^A-[1-9][0-9]*$ ]] || exit 2
+[ "$seen_attention" = 0 ] || [ -n "$ATTENTION" ] || exit 2
+
+# 宣言: 未宣言（null）と、不正な宣言（文字列でない・空・* など）を分ける。どちらも push しない
+ptype="$(cfg '.release.tagPattern | type' null)"
+if [ "$ptype" = null ]; then
+	refuse 3 tag-pattern-undeclared "このプロジェクトは release.tagPattern を宣言していません（profile に宣言するか、人に返してください）"
+fi
+pattern=""
+[ "$ptype" != string ] || pattern="$(cfg '.release.tagPattern')"
+if [ -z "$pattern" ] || ! node "$SCRIPT_DIR/../src/release.ts" check-pattern "$pattern" >/dev/null 2>&1; then
+	refuse 3 tag-pattern-invalid "release.tagPattern の宣言が不正です（英数字と . _ / - と * ? だけ。先頭は * ? 以外）"
+fi
+
+if ! node "$SCRIPT_DIR/../src/release.ts" check-tag "$pattern" "$TAG" >/dev/null 2>&1; then
+	refuse 4 tag-mismatch "タグ「$TAG」は tagPattern「$pattern」に一致しません"
+fi
+if ! git check-ref-format "refs/tags/$TAG"; then
+	refuse 4 tag-invalid "タグ「$TAG」は git の ref 名として不正です"
+fi
+
+ROOT="$("$SCRIPT_DIR/harness-config" --root)" || fail "プロジェクトのルートを決められません"
+base="$(cfg '.baseBranch' main)"
+prefix="$(cfg '.branchPrefix' 'fix/issue-')"
+
+if [ -n "$PR_ARG" ]; then
+	PR="$PR_ARG"
+else
+	PR="$(gh pr list --state merged --head "${prefix}${ISSUE}" --json number -q '.[0].number // empty')" || fail "PR を探せません"
+	[ -n "$PR" ] || refuse 4 pr-not-merged "Issue #$ISSUE のマージ済みの PR がありません" "--pr で PR を指定できます。"
+fi
+
+pr_meta="$(gh pr view "$PR" --json number,state,isCrossRepository,baseRefName,headRefOid,mergeCommit)" || fail "PR #$PR を読めません"
+state="$(jq -r '.state // ""' <<<"$pr_meta" 2>/dev/null)" || fail "PR の応答が不正です"
+[ "$state" = MERGED ] || refuse 4 pr-not-merged "PR #$PR はマージ済みではありません" "先に harness-merge でマージしてください。"
+[ "$(jq -r '.isCrossRepository | tostring' <<<"$pr_meta")" = false ] || refuse 4 pr-unavailable "PR #$PR は fork の PR です" ""
+[ "$(jq -r '.baseRefName // ""' <<<"$pr_meta")" = "$base" ] || refuse 4 base-mismatch "PR #$PR の base が $base ではありません" ""
+merge="$(jq -r '.mergeCommit.oid // ""' <<<"$pr_meta")"
+pr_head="$(jq -r '.headRefOid // ""' <<<"$pr_meta")"
+[[ "$merge" =~ ^[a-f0-9]{40}$ ]] && [[ "$pr_head" =~ ^[a-f0-9]{40}$ ]] || refuse 4 pr-unavailable "PR #$PR のマージ commit を確認できません" ""
+
+# 承認の照合（承認依頼の本文・A・head）。読取りに失敗したら環境の失敗
+evaluation="$(node "$SCRIPT_DIR/../src/harness-release.ts" evaluate "$ISSUE" "$PR" "$TAG" "${ATTENTION:-none}")" || fail "承認の照合に必要な情報を読めません（GitHub・台帳）"
+if [ "$(jq -r '.ok // false' <<<"$evaluation" 2>/dev/null)" != true ]; then
+	reason="$(jq -r '.reason // "approval-missing"' <<<"$evaluation" 2>/dev/null || echo approval-missing)"
+	refuse 4 "$reason" "版上げ PR の承認依頼に「リリース: マージ後にタグ …」の行（harness-phase --release-tag）と、その人の OK が必要です。"
+fi
+attention_out="$(jq -r '.attention // ""' <<<"$evaluation")"
+
+# 既存のタグ。同じ commit を指していれば再実行として成功（上書きしない）
+remote_tag_sha() {
+	local out sha
+	out="$(git -C "$ROOT" ls-remote origin "refs/tags/$TAG" "refs/tags/$TAG^{}")" || return 1
+	# ls-remote は末尾一致なので、refs/heads/refs/tags/<TAG> のブランチを除き、ref 名が完全一致する行だけを採る
+	sha="$(awk -v r="refs/tags/$TAG" '$2 == r "^{}" {print $1; exit}' <<<"$out")"
+	[ -n "$sha" ] || sha="$(awk -v r="refs/tags/$TAG" '$2 == r {print $1; exit}' <<<"$out")"
+	printf '%s' "$sha"
+}
+# 末尾一致する別の ref（refs/heads/refs/tags/<TAG> など）があると、git push の宛先 refs/tags/<TAG> がそちらに解決され、
+# ブランチを上書きしかねない。タグ無しとして進めず、人の確認に回す
+ambiguous="$(git -C "$ROOT" ls-remote origin "refs/tags/$TAG" | awk -v r="refs/tags/$TAG" '$2 != r {print $2; exit}')" || fail "リモートのタグを読めません"
+[ -z "$ambiguous" ] || refuse 4 tag-ambiguous "リモートの ref「$ambiguous」がタグ名「$TAG」と紛らわしいため、push しません" "ブランチの整理は人が行います。"
+existing="$(remote_tag_sha)" || fail "リモートのタグを読めません"
+if [ -n "$existing" ]; then
+	if [ "$existing" = "$merge" ]; then
+		jq -nc --arg tag "$TAG" --arg commit "$merge" --argjson pr "$PR" --argjson issue "$ISSUE" \
+			'{tag:$tag,commit:$commit,pr:$pr,issue:$issue,state:"already-pushed"}'
+		exit 0
+	fi
+	refuse 4 tag-exists "タグ「$TAG」は既に別の commit を指しています" "削除や付け替えは人が行います（worker は行いません）。"
+fi
+
+# main の head がそのマージ commit であること（マージ後の main の head だけに push する）
+main_head="$(git -C "$ROOT" ls-remote origin "refs/heads/$base" | awk 'NR==1 {print $1}')" || fail "リモートの $base を読めません"
+[ "$main_head" = "$merge" ] || refuse 4 main-moved "リモートの $base の head がマージ commit ${merge:0:7} ではありません" "新しい版で出し直してください。"
+
+git -C "$ROOT" fetch origin "$base" >/dev/null 2>&1 || fail "git fetch origin $base に失敗しました"
+git -C "$ROOT" cat-file -e "$merge^{commit}" 2>/dev/null || fail "マージ commit ${merge:0:7} がローカルにありません"
+
+# 軽量タグを直接作って push する（ローカルにタグは作らない）。force・削除・上書きの形は使わない
+git -C "$ROOT" push origin "$merge:refs/tags/$TAG" >/dev/null 2>&1 || fail "push-failed: タグ「$TAG」の push に失敗しました"
+
+pushed="$(remote_tag_sha)" || fail "push 後のタグを読めません"
+[ "$pushed" = "$merge" ] || fail "push 後のタグ「$TAG」が ${merge:0:7} を指していません"
+
+if ! gh pr comment "$PR" --body "タグ \`$TAG\` を \`${merge:0:7}\` に push しました（#$PR のマージ後の $base の head。公開は CI）${attention_out:+（承認: $attention_out）}" >/dev/null 2>&1; then
+	echo "harness-release: タグは push 済みですが、PR への記録に失敗しました" >&2
+fi
+jq -nc --arg tag "$TAG" --arg commit "$merge" --argjson pr "$PR" --argjson issue "$ISSUE" \
+	'{tag:$tag,commit:$commit,pr:$pr,issue:$issue,state:"pushed"}'

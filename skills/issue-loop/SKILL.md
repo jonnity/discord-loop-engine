@@ -172,7 +172,7 @@ tmux ウィンドウ {codex-impl-12 の window-id, ...} を最大3分監視し�
 
 `harness-inbox` の終了値と全 JSONL を確認し、非0なら部分出力を採用せず head 変更も止める。
 `issue-cycle` Step 0 と「承認回収の仕分けと共通通知」（CHAT_REJECTION_BEGIN〜CHAT_REJECTION_END）を使う。
-`chat-merge-ok` は対象 WT を解決し、body と attention を引数のまま渡して同じ tick の Phase 6 で harness-merge を試す。
+`chat-merge-ok` は対象 WT を解決し、body と attention を引数のまま渡して同じ tick の Phase 6 で、単純形（issue-cycle Phase 6。1 回の Bash に入口だけを書き、`cd`・`&&`・`||`・`;`・`|` を付けない）の harness-merge を試す。
 GitHub NG を優先し、ready な GitHub OK より台帳の非 OK 回答（resolvedAt）が新しければ `chat-not-approved` として共通通知へ回す。それ以外の `merge-ok` は台帳系より優先。open A は回答待ちで通知/再依頼しない。
 `chat-not-approved` は A・reason ごとに1回だけ共通通知。失敗した tick 中に具体的な待ち理由を Issue に残す。
 `missing-attention` は正常な台帳と attentionSeq で実不在を確認したものだけ、同じ WT で Phase 5-4 の正式な新 A を発行する。
@@ -327,7 +327,7 @@ PR の CI が失敗したら（購読イベント、または tick ごとの `gh
       `harness-merge --pr N --chat-approval "<本文>" --attention "{meta.attention}"` を使う。
       A は推測せず、非0なら PR inbox と待ち理由を窓口へ返す。Issue の NG 手順へ流さない。
     - `meta.kind=merge` で meta.issue が非空 → 明示の NG・修正指示なら Phase 6 NG（issue-cycle の ### NG）へ進む。
-      それ以外は対象 WT で `harness-merge {meta.issue} --chat-approval "<本文>" --attention "{meta.attention}"` を試す即時経路を維持する。
+      それ以外は単純形（issue-cycle Phase 6。`--chat-approval` には本文の先頭行を単引用符で渡し、`cd` や `||` を付けない）で `harness-merge {meta.issue} --chat-approval "<本文>" --attention "{meta.attention}"` を試す即時経路を維持する。
       ただし A の meta.pr が正整数で、`gh pr view {meta.pr} --json headRefName -q .headRefName` が branchPrefix+{meta.issue}（`harness-config '.branchPrefix' fix/issue-` で得る。既定 `fix/issue-{meta.issue}`）でないときだけ
       `harness-merge {meta.issue} --pr {meta.pr} --chat-approval "<本文>" --attention "{meta.attention}"` を使う
       （head が branchPrefix+番号でない既存 PR は `--pr` なしでは見つからない（pr-unavailable 等））。head が branchPrefix+{meta.issue} の PR は従来どおり `--pr` なし
@@ -335,7 +335,7 @@ PR の CI が失敗したら（購読イベント、または tick ごとの `gh
       `--pr` ではラベルが付いている限りすべての経路で拒否される（request-inactive。ラベルを外し、OK コメント / Approve、または PR に一致するチャット回答を使う）。
       ラベルは `--pr` なしの経路で新しい GitHub の NG を隠しうる（既存の限界）ため、`--pr` で扱う PR は worker が PR 上の NG を目で確かめてからマージする。
       tick の `harness-inbox` は branchPrefix+番号の PR しか見ないため、`--pr` で扱う PR の merge-ok・NG・stale は tick に出ない。チャットの即時経路か明示の指示で扱う。
-      窓口が「PR が GitHub 上で承認された」と明示して伝えてきたときは、対象 WT で `harness-merge {meta.issue} --pr <PR番号>` を実行する（承認の検証はマージ側が行い、worker は承認を判断しない）。
+      窓口が「PR が GitHub 上で承認された」と明示して伝えてきたときは、単純形で `harness-merge {meta.issue} --pr <PR番号>` を実行する（承認の検証はマージ側が行い、worker は承認を判断しない）。
       台帳の保存済み回答・最新完成marker・現 head・scope を再検証し、引数の引用だけでは承認しない。meta.attention 欠落は推測しない。
       非0なら stderr の構造化診断を issue-cycle の CHAT_REJECTION_BEGIN〜CHAT_REJECTION_END の共通手順へ渡す。
       pending/復旧は対象 phase の終了値で再分類し、同じ A・reason の通知は1回。CI/mergeable/hook は Issue の待ち理由だけを残す。

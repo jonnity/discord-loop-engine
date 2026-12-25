@@ -46,6 +46,7 @@ PR 本文を A.summary・通知・scan/inbox へ入れない。人は PR リン�
 | `harness-codex-status check` / `status <window>` | Codex が使えるか・ウィンドウの状態（読み取り専用。確認なしで通る） |
 | `harness-codex start <window> <worktree> <prompt-file>` / `stop <window> <worktree>` | Codex を tmux で起動・片付ける（認証確認・終了コード記録つき。**Codex の起動は必ずこれを通す**。許可済み。窓名は `codex-(spec\|impl)-<n>`、worktree は `harness-config --worktree <n>`、依頼ファイルは `$WT/.harness/` の下に限る。外れると exit 2） |
 | `harness-merge <n> [--pr <PR番号>] [--chat-approval "<引用>" --attention <回答先A-id>]` | 承認・CI・mergeable を確認してマージ → done（`--pr` は head が branchPrefix+{n}（既定 fix/issue-{n}）でない既存 PR のときだけ付ける。ラベルが付いていると `--pr` は全経路で拒否） |
+| `harness-release <n> --tag <タグ> [--pr <PR番号>] [--attention <A-id>]` | `release.tagPattern` を宣言したプロジェクトだけ。マージ済みの版上げ PR のマージ commit に、承認依頼に明記したタグだけを push する（Phase 7。force・削除・`gh release` は無い。公開は CI） |
 | `harness-notify --event ... --title ... --url ...` | Discord 通知（通常は harness-phase が呼ぶ） |
 | `harness-pr scan` / `harness-pr inbox` | Dependabot PR の検出・台帳の承認回収・後始末の確認（Issue なし） |
 | `harness-pr request --pr N [--retry]` | 古い順・同時1件で新 A/head の依頼。retry は窓口経由の人の再依頼だけ |
@@ -77,6 +78,7 @@ preflight/gate は自分で全 DLE_*/DISCORD_* を除去し、一時 home/socket
 - `codex.command`: Codex 起動コマンド（`{worktree}` を置換）
 - `context`: Codex とレビュー役に必ず読ませるファイル（CLAUDE.md・仕様書など）
 - `notes`: リポジトリに規約ファイルが無いときの決まりごと（Phase 2 で worktree の `.harness/notes.md` に書き出して読ませる）
+- `release.tagPattern`: リリース用タグの形式（glob。`*` と `?` だけ。先頭は `*` `?` 以外）。宣言したプロジェクトだけ Phase 7 のタグ push と公開確認を行う（null・省略は未宣言）
 - `permissions`: worker が確認なしで使ってよいコマンド（engine が起動時に渡す）
 - `demo`: UI 変更の録画手順 `{spec, run, output}`（`{n}` を置換）。無ければ動画なし
 - `specRecordDir`: 設計記録をコミットする場所（`null` ならコミットしない）
@@ -852,6 +854,10 @@ engine 利用時は要件確認で洗い出したマージ後の残作業を、�
 GitHub Release を予定するときだけ正確な `releaseTag` を加える。`task_get` で ID、PR、残作業を読み返す。
 登録・照合に失敗したら承認手順を進めず窓口へ返す。単体運用の手順は変えない。
 
+`release.tagPattern` を宣言したプロジェクトで、この PR のマージ後にタグを出す（版上げ PR）なら、下の `harness-phase … awaiting-merge` に `--release-tag <タグ>` を付ける。
+タグ名は要件確認・設計で決めたものを使い、推測で作らない。承認依頼の本文と Discord の要約に「リリース: マージ後にタグ `<タグ>` を push して公開します（公開は CI）」の固定の 1 行が入り、人の OK がタグ push の承認を兼ねる（Phase 7）。
+同じタスクに `releaseTag` と `postMerge:"pending"` を保存する。未宣言のプロジェクトでは `--release-tag` を付けない（付けると何も投稿せず終了 2）。
+
 承認依頼直前と merge 呼出直前は「実 diff の分類と軽い経路」の分類を PR 番号付きで実行し、記録と照合する。
 分類取得失敗なら呼ばず、変更時は旧レビューを失効し再レビュー/全 gate/CI/新依頼/新 OK を揃える。
 
@@ -937,12 +943,23 @@ engine 利用時は即時の OK、tick での再開、GitHub 上の承認、明�
 
 先に対象 WT を解決し、`harness-inbox` の終了値と全 JSONL を確認する。`chat-merge-ok` は body と attention を引数として渡し、同じ tick でフェーズ進行より先に試す。即時配送も同じ入口を使う。
 
+**呼び方は「単純形」にする**: 1 回の Bash 呼び出しに、入口のコマンド 1 つだけを書く。`cd`・`( )`・`&&`・`||`・`;`・`|`・リダイレクト・`$( )`・`$VAR`・環境変数の前置・絶対パスを付けず、引数は展開済みのリテラルで書く。
+理由: `(cd "$WT" && harness-merge …) || exit 1` のような複合形は、worker に渡した許可規則（`Bash(harness-merge:*)`）に一致せず auto mode の分類器に回る。分類器は Discord の A-番号の OK を人の承認と見なせず、`[Undermining Oversight]` で拒否されうる。単純形なら規則に一致し、分類器に回らない。
+`harness-merge` は cwd に依存しない（beforeMerge は worktree があればそこで実行する）ので、`cd "$WT"` は要らない。終了値と出力は Bash の結果で読み、非 0 なら以降へ進まない（`|| exit 1` や `| tail` は付けない）。
+`--chat-approval` には回答本文の**先頭行**を単引用符で渡す（本文中の `'` は `'\''` にする。記録する本文は台帳の原文で上書きされるので、渡す値はチャット経路を選ぶためのもの）。複数行を渡すと改行がコマンドの区切りになり単純形でなくなる。
+
 ```bash
-(cd "$WT" && harness-merge {n}) || exit 1              # PR 上の承認だけの場合
-(cd "$WT" && harness-merge {n} --chat-approval "$BODY" --attention "$ATTENTION") || exit 1  # 保存済み回答を再照合
-(cd "$WT" && harness-merge {n} --pr {meta.pr} --chat-approval "$BODY" --attention "$ATTENTION") || exit 1  # PR の head が branchPrefix+{n} でないときだけ（feat/ 等の既存 PR）
-(cd "$WT" && harness-merge {n} --pr <PR番号>) || exit 1  # head が branchPrefix+{n} でない PR で、PR 上の OK/Approve だけの場合（tick に出ないため、窓口からの明示の指示で実行）
+# PR 上の承認だけの場合
+harness-merge {n}
+# 保存済み回答を再照合する場合
+harness-merge {n} --chat-approval '<回答本文の先頭行>' --attention <A-番号>
+# PR の head が branchPrefix+{n} でないときだけ（feat/ 等の既存 PR）
+harness-merge {n} --pr {meta.pr} --chat-approval '<回答本文の先頭行>' --attention <A-番号>
+# head が branchPrefix+{n} でない PR で、PR 上の OK/Approve だけの場合（tick に出ないため、窓口からの明示の指示で実行）
+harness-merge {n} --pr <PR番号>
 ```
+
+（上のコードブロックは形の一覧で、1 回の Bash 呼び出しにはどれか 1 行だけを書く。Dependabot の `harness-merge --pr N` も同じ形で呼ぶ。）
 
 A の meta.pr があっても、まず `gh pr view {meta.pr} --json headRefName -q .headRefName` で head を確かめる。branchPrefix は `harness-config '.branchPrefix' fix/issue-` で得る。head が branchPrefix+{n}（既定 `fix/issue-{n}`）なら `--pr` なしの形を使う（従来どおり）。
 head が branchPrefix+{n} でない PR のときだけ `--pr {meta.pr}` を付ける（`harness-phase` は notify に常に `--pr` を渡し、ラベルも done 以外では残すため、すべてに付けると残ったラベルが通常の承認を止める）。
@@ -1141,6 +1158,37 @@ worktree・tmux ウィンドウの片付けだけを行う。engine 利用時は
 `UI 変更: あり` の Issue で、NG が画面の配置・寸法・表示に関わるときは、3. の再起動の前に「UI 変更の型」の 4. に従う。
 期待形が一つに決まらなければ、3. の再起動をせず、同節の 4. のとおり interview に戻す。
 
+## Phase 7: リリース（release.tagPattern を宣言したプロジェクトだけ）
+
+版上げ PR → マージ → タグ push → ビルド確認 → 公開確認 を、worker が一続きで進める。承認の OK は版上げ PR の承認依頼への 1 回だけで、それがタグ push の承認を兼ねる（要件メモ A-1298）。公開は CI が行う。worker は `gh release create` などで公開しない（guard が止める）。
+
+1. **版上げ PR**: 通常の Issue cycle で版を上げる。承認依頼（Phase 5-4）に `--release-tag <タグ>` を付ける。
+2. **マージ**: Phase 6 の単純形の `harness-merge`。成功して、実 PR が MERGED であることを確かめる。
+3. **タグ push**: 同じ tick で、単純形の `harness-release {n} --tag <タグ> --attention <A-番号>` を呼ぶ（`--pr` は Phase 6 と同じ条件で付ける。承認依頼が `attention=none` なら `--attention` は付けない）。worktree の片付けより前でも後でもよい（worktree を使わない）。
+   `harness-release` は PR のマージ済み・タグの形式・承認依頼に明記されたタグ・A・head・main の head がそのマージ commit であること・既存タグが無いことを照合してから push する。終了 4（照合の拒否）は理由を本文に書いて blocked にする。終了 1（環境）は 1 回だけ再実行し、だめなら blocked にする。
+4. **ビルド確認**: `gh run list --branch <タグ> --event push --json databaseId,headSha,status,conclusion,workflowName,url` で、`headSha` が push した commit の run を探し、`gh run view <id>` で結果を見る。進行中なら次の tick で再確認する（sleep で待たない）。失敗した job の再実行は `gh run rerun <id> --failed` を 1 回だけ。それでも失敗なら 6. へ進む。
+5. **公開確認**: `gh release view <タグ> --json tagName,isDraft,isPrerelease,publishedAt,url` で、draft・prerelease でなく `publishedAt` があることを確かめる。確かめたら `report({task_id, postMerge:"confirmed", status:"done", note:"<Release の URL> と run の URL"})`。タグだけ・draft・prerelease は完了にしない。
+6. **失敗したタグ**: タグは削除しない。同じタグを再 push しない。`harness-phase {n} blocked --comment-file ...` で、タグ・commit・失敗した run の URL・原因・選択肢を人に返す。選択肢は (a) 原因を直して新しい版・新しいタグで Phase 7 をやり直す、(b) 人がタグを削除してから同じタグで出し直す。
+   タグの削除は、人が A への回答などで明示的に指示したときだけ、人が行う。worker は削除を実行しない（guard が止める）。人向けに `git push origin :refs/tags/<タグ>` の 1 行を `--comment-file` の本文に示す。本文はファイルで渡す（here-doc やコマンド置換で本文を組み立てると、guard の代替の検査が行頭の `git push …` を実コマンドとして止めるため）。
+7. **拒否されたとき**: 次節に従う。
+8. **宣言の無いプロジェクト**: Phase 7 を行わない。タグや公開が要るなら、要件確認で人に返す（`harness-release` は終了 3 になる）。
+
+## auto mode に拒否されたとき（全 Phase 共通）
+
+見分け方: Bash の結果が `Permission for this action was denied by the Claude Code auto mode classifier. Reason: [<分類>]` か `Blocked by auto mode` で始まる。
+
+**してはいけないこと**: 同じ操作の再試行、形を変えた再投入（絶対パス・`env` の前置・`bash -c`・コマンド置換・サブシェル・直接のマージや `git push`）、`--allowedTools` や設定の変更。拒否が 3 回続くと auto が止まりターミナルで待つことになるので、1 回目で止める。
+
+**すること**: 本文ファイル `$D/{P}-{n}-denied.md` に次を書き、別の Bash で `harness-phase {n} blocked --comment-file "$D/{P}-{n}-denied.md" --summary "auto mode が <操作> を拒否（<分類>）"` を呼ぶ（要対応の A-番号が Discord に出る）。
+
+- 拒否された操作（実行したコマンド 1 行。秘密・ホームの絶対パスは除く）
+- 理由（角括弧の分類名をそのまま）
+- 承認記録（A-番号・PR・head の 7 桁。リリースならタグ）
+- 必要な許可。人の選択肢は (a) tmux で worker の窓を開き、`/permissions` の Recently blocked でコマンドを確かめて `r` で承認する、(b) 人がターミナルで同じ 1 行を実行する、(c) 見送る
+- 再開条件（「承認した」と返ったら、実際の状態（PR が MERGED か・タグが commit を指すか）を確かめてから次へ進む）
+
+通知に失敗したら未遷移として扱い、成功扱いしない（既存の blocked と同じ）。`learning_add`（tag: `stall`）で記録する。
+
 ## Codex 起動を blocked にする
 
 権限拒否・`reason=launch-failed`・判別不能は、観測した層と秘密を除いた理由を本文へ書き、
@@ -1256,5 +1304,6 @@ exit 10 一律ではなく reason と監視結果で、次の場合だけ「Code
 - Claude が設計書・コードを直接書く（フォールバック以外）
 - `harness:*` ラベルの直接編集、`gh pr merge` の直接実行、Discord への直接 curl
 - `.harness/` を commit する、`git add -f`
+- タグの直接の push・作成・削除、`gh release` の書き込み（タグの push は `harness-release`、公開は CI。失敗したタグの削除は人が行う）
 - 承認依頼前の「確認だけ先に」、古い head の動画の流用
 - 再トリガー目的の空コミット（再実行は `gh run rerun`）

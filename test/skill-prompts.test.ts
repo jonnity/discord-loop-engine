@@ -1368,7 +1368,9 @@ test("#27: head が branchPrefix+n でない PR だけ --pr 付きの harness-me
 	const form = 'harness-merge {meta.issue} --pr {meta.pr} --chat-approval "<本文>" --attention "{meta.attention}"';
 	assert.ok(loop.includes(form));
 	assert.ok(concierge.includes(form));
-	assert.ok(cycle.includes('harness-merge {n} --pr {meta.pr} --chat-approval "$BODY" --attention "$ATTENTION"'));
+	assert.ok(
+		cycle.includes("harness-merge {n} --pr {meta.pr} --chat-approval '<回答本文の先頭行>' --attention <A-番号>"),
+	);
 	// branchPrefix+n の PR は --pr なし。--pr は head がそれ以外のときだけ（残ったラベルが通常の承認を止めないため）
 	for (const t of [loop, cycle, concierge]) assert.ok(t.includes("headRefName"), "headRefName で head を確かめる");
 	assert.ok(cycle.includes("head が branchPrefix+{n} でない PR のときだけ `--pr {meta.pr}` を付ける"));
@@ -1379,7 +1381,9 @@ test("#27: head が branchPrefix+n でない PR だけ --pr 付きの harness-me
 		assert.ok(!t.includes("`fix/issue-{meta.issue}` でない") && !t.includes("`fix/issue-{n}` でない"));
 	// F3: PR 上の OK/Approve だけの --pr 形を worker が実行できる
 	assert.ok(
-		cycle.includes('(cd "$WT" && harness-merge {n} --pr <PR番号>) || exit 1  # head が branchPrefix+{n} でない PR で'),
+		cycle.includes(
+			"# head が branchPrefix+{n} でない PR で、PR 上の OK/Approve だけの場合（tick に出ないため、窓口からの明示の指示で実行）\nharness-merge {n} --pr <PR番号>\n",
+		),
 	);
 	assert.ok(loop.includes("`harness-merge {meta.issue} --pr <PR番号>` を実行する（承認の検証はマージ側が行い"));
 	assert.ok(cycle.includes("`--pr` ではラベルが付いている限りすべての経路で拒否される（ラベルを外す。"));
@@ -1742,4 +1746,69 @@ test("T7 後工程と照合の指示は窓口、通常・独自の worker に届
 	assert.match(section(skill, "### 5-4.", "## Phase 6:"), /postMerge/);
 	assert.match(section(skill, "## Phase 6:", "### 未完了依頼"), /task_get/);
 	for (const doc of [read("skills/concierge/SKILL.md"), channel]) assert.match(doc, /task-reconcile/);
+});
+
+test("#126: Phase 6 の harness-merge は単純形（cd・サブシェル・|| exit を付けない）で、理由と作法を書く", () => {
+	const root = path.resolve(import.meta.dirname, "..");
+	const cycle = readFileSync(path.join(root, "skills/issue-cycle/SKILL.md"), "utf8");
+	const loop = readFileSync(path.join(root, "skills/issue-loop/SKILL.md"), "utf8");
+	assert.ok(!/\(cd "\$WT" && harness-merge/.test(cycle.replace(/理由: `\(cd "\$WT" && harness-merge[^`]*`/, "")));
+	for (const form of [
+		"harness-merge {n}\n",
+		"harness-merge {n} --chat-approval '<回答本文の先頭行>' --attention <A-番号>\n",
+		"harness-merge {n} --pr {meta.pr} --chat-approval '<回答本文の先頭行>' --attention <A-番号>\n",
+		"harness-merge {n} --pr <PR番号>\n",
+	])
+		assert.ok(cycle.includes(form), form);
+	for (const phrase of [
+		"単純形",
+		"許可規則（`Bash(harness-merge:*)`）に一致せず auto mode の分類器に回る",
+		"`cd`・`( )`・`&&`・`||`・`;`・`|`・リダイレクト・`$( )`・`$VAR`・環境変数の前置・絶対パスを付けず",
+		"回答本文の**先頭行**を単引用符で渡す",
+		"`|| exit 1` や `| tail` は付けない",
+	])
+		assert.ok(cycle.includes(phrase), phrase);
+	assert.ok(loop.includes("単純形"), "issue-loop の即時経路も単純形を指す");
+	assert.ok(!/対象 WT で `harness-merge/.test(loop));
+});
+
+test("#126: auto mode に拒否されたときの節は、再試行せず blocked で操作・理由・必要な許可・承認記録・再開条件を出す", () => {
+	const cycle = readFileSync(path.join(path.resolve(import.meta.dirname, ".."), "skills/issue-cycle/SKILL.md"), "utf8");
+	const start = cycle.indexOf("## auto mode に拒否されたとき（全 Phase 共通）");
+	assert.ok(start > 0);
+	const section = cycle.slice(start, cycle.indexOf("\n## ", start + 10));
+	for (const phrase of [
+		"Permission for this action was denied by the Claude Code auto mode classifier",
+		"同じ操作の再試行、形を変えた再投入",
+		"1 回目で止める",
+		'harness-phase {n} blocked --comment-file "$D/{P}-{n}-denied.md"',
+		"拒否された操作",
+		"理由（角括弧の分類名をそのまま）",
+		"承認記録（A-番号・PR・head の 7 桁。リリースならタグ）",
+		"必要な許可",
+		"再開条件",
+		"通知に失敗したら未遷移として扱い",
+	])
+		assert.ok(section.includes(phrase), phrase);
+});
+
+test("#126: Phase 7 は版上げ PR からタグ push・ビルド確認・公開確認までと、失敗したタグの扱いを書く", () => {
+	const cycle = readFileSync(path.join(path.resolve(import.meta.dirname, ".."), "skills/issue-cycle/SKILL.md"), "utf8");
+	const start = cycle.indexOf("## Phase 7: リリース");
+	assert.ok(start > 0);
+	const section = cycle.slice(start, cycle.indexOf("\n## ", start + 10));
+	for (const phrase of [
+		"--release-tag",
+		"harness-release {n} --tag",
+		"gh run list --branch <タグ>",
+		"gh release view <タグ>",
+		'postMerge:"confirmed"',
+		"タグは削除しない",
+		"同じタグを再 push しない",
+		"人が A への回答などで明示的に指示したときだけ、人が行う",
+		"worker は削除を実行しない",
+		"`harness-release` は終了 3 になる",
+	])
+		assert.ok(section.includes(phrase), phrase);
+	assert.ok(cycle.includes("`--release-tag <タグ>` を付ける"), "5-4 に --release-tag");
 });
