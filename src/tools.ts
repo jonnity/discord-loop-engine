@@ -161,6 +161,30 @@ export const TOOLS: ToolDef[] = [
 		roles: ["concierge"],
 	},
 	{
+		name: "dispatches_list",
+		description: "窓口の依頼（D-番号）の一覧（既定は開いているものだけ）",
+		inputSchema: {
+			additionalProperties: false,
+			type: "object",
+			properties: {
+				project: s("プロジェクト名（worker は自分のプロジェクトだけ）"),
+				all: { type: "boolean", description: "閉じた依頼も含める" },
+			},
+		},
+		roles: ["concierge", "worker"],
+	},
+	{
+		name: "dispatch_close",
+		description: "窓口の依頼（D-番号）を、投稿せずに閉じる",
+		inputSchema: {
+			additionalProperties: false,
+			type: "object",
+			properties: { id: s("D-3 など"), note: s("閉じる理由") },
+			required: ["id"],
+		},
+		roles: ["concierge"],
+	},
+	{
 		name: "board_show",
 		description: "ボード（あなた待ち・作業中・次に着手）を文字で得る",
 		inputSchema: { additionalProperties: false, type: "object", properties: {} },
@@ -371,6 +395,7 @@ export const TOOLS: ToolDef[] = [
 				phase: s(""),
 				from_phase: s("遷移前のフェーズ（harness-phase が読んだラベルから。強制整理の境界の識別に使う）"),
 				transition_id: s("harness-phase の呼出しごとの UUID（再送の識別）"),
+				dispatch: s("完了を知らせる依頼の D-番号（event=info のときだけ）"),
 			},
 		},
 		roles: ["cli"],

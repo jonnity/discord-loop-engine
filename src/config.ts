@@ -85,6 +85,8 @@ export interface Config {
 	dashboard?: { enabled: boolean; host: string; port: number; allowedHosts: string[] };
 	/** マージ後に実運用 checkout を更新して engine を再起動する設定。optional（型付きの Config リテラルを壊さない）。未設定・null は無効 */
 	selfUpdate?: SelfUpdateConfig | null;
+	/** 窓口の依頼の完了通知。optional（型付きの Config リテラルを壊さない）。未設定は 30 分 */
+	dispatch?: { overdueMinutes: number };
 }
 
 export interface SelfUpdateConfig {
@@ -345,6 +347,9 @@ export function loadConfig(home = dleHome()): Config {
 			promoteAfter: num(r.promoteAfter, 3),
 		},
 		board: { enabled: (raw.board as Record<string, unknown> | undefined)?.enabled !== false },
+		dispatch: {
+			overdueMinutes: num((raw.dispatch as Record<string, unknown> | undefined)?.overdueMinutes, 30),
+		},
 		git: readGit(raw.git),
 		selfUpdate: selfUpdate && "ok" in selfUpdate ? selfUpdate.ok : null,
 		...(reactionEmoji !== undefined ? { reactionEmoji } : {}),

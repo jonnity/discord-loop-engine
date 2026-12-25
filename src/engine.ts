@@ -30,6 +30,9 @@ import { resolveModels, validateModels } from "./harness-models.ts";
 import {
 	type Attention,
 	type AttentionKind,
+	type Dispatch,
+	type DispatchClose,
+	type DispatchFile,
 	KIND_LABEL,
 	Ledger,
 	TASK_STATUSES,
@@ -149,6 +152,12 @@ const FROM_PHASES = Object.keys(PHASE_STATUS).filter((k) => k !== "done");
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 /** 整理の機会（ticket）の有効時間。この間に checkpoint が来なければ、通常どおり作業を続けさせる */
 const PHASE_TICKET_MS = 60_000;
+/** 紐づくタスクの完了から保険の投稿までの猶予（worker の info を先に待つ） */
+const INSURANCE_GRACE_MINUTES = 2;
+/** マージ完了の sent を待ってから保険の投稿を出すまでの時間 */
+const MERGE_WAIT_MINUTES = 30;
+/** dispatchTick と dispatches_list で同じ経過分を出す */
+const elapsedMinutes = (from: string, now: number) => Math.floor((now - Date.parse(from)) / 60_000);
 const HANDOFF_MAX_BYTES = 64 * 1024;
 
 /** checkpoint の拒否応答。text や本文は含めない */
@@ -256,6 +265,9 @@ export class Engine {
 	private wakeSequence = 0;
 	private wakeSendSequence = 0;
 	private workController = new AbortController();
+	/** いま投稿中の依頼の予約トークン。予約の保存後に engine が落ちた「claimed」と区別する */
+	private postingDispatches = new Set<string>();
+	private brokenDispatchesLogged = "";
 	private workPoll?: Promise<void>;
 	private workTargets = new Map<string, WakeProject>();
 	private workClocks = new Map<string, WorkClock>();
@@ -1038,13 +1050,79 @@ export class Engine {
 				if (!this.ledger.projects().some((p) => p.name === project))
 					throw new Error(`プロジェクト ${project} は登録されていません`);
 				const task = str(a.task_id);
-				const how = this.deliver(project, `窓口からの依頼${task ? `（${task}）` : ""}:\n${str(a.text)}`, {
+				// 検査（副作用なし）を記録・配送より先に済ませる。記録の後でエラーにすると、窓口の再送で D-番号が増える
+				let taskDone = false;
+				if (task) {
+					let t: Task;
+					try {
+						t = this.ledger.strictTask(task).task;
+					} catch {
+						throw new Error(`タスク ${task} がありません（または台帳を読めません）`);
+					}
+					if (t.project !== project) throw new Error("task_id と project が一致しません");
+					taskDone = t.status === "done";
+				}
+				const warnings: string[] = [];
+				let id: string | null = null;
+				try {
+					id = this.ledger.addDispatch({
+						project,
+						taskId: task,
+						text: str(a.text),
+						createdAt: new Date(this.wakeWall()).toISOString(),
+					}).id;
+				} catch (e) {
+					// 壊れた dispatches.json は上書きしない。補助の台帳のために依頼そのものを止めない
+					this.ledger.journal(`[${project}] 依頼を記録できません: ${(e as Error).message}`);
+					warnings.push("依頼の台帳を読めないため記録していません");
+				}
+				const label = [id, task].filter(Boolean).join("・");
+				const how = this.deliver(project, `窓口からの依頼${label ? `（${label}）` : ""}:\n${str(a.text)}`, {
 					from: "concierge",
+					...(id ? { dispatch: id } : {}),
 					...(task ? { task } : {}),
 				});
 				this.requestWake(project, "dispatch");
-				if (task) this.ledger.updateTask(task, {}, `worker に依頼: ${str(a.text).slice(0, 80)}`);
-				return { delivery: how };
+				if (task) {
+					try {
+						this.ledger.updateTask(task, {}, `worker に依頼${id ? `（${id}）` : ""}: ${str(a.text).slice(0, 80)}`);
+					} catch (e) {
+						this.ledger.journal(`[${project}] ${task} への依頼の記録に失敗: ${(e as Error).message}`);
+						warnings.push(`台帳への記録に失敗しました（依頼${id ? ` ${id}` : ""}は配送済み）`);
+					}
+				}
+				if (taskDone)
+					warnings.push(
+						`${task} は完了済みのため、台帳の完了では完了を検知できません。worker の完了通知（info）か、未完了の依頼の一覧で確かめてください`,
+					);
+				return { delivery: how, dispatch: id, ...(warnings.length ? { warning: warnings.join("\n") } : {}) };
+			}
+			case "dispatches_list": {
+				const f = this.ledger.strictDispatches();
+				const project = who.role === "worker" ? who.name : str(a.project);
+				if (who.role === "worker" && str(a.project) && str(a.project) !== who.name)
+					throw new Error("worker は自分のプロジェクトの依頼だけを見られます");
+				const now = this.wakeWall();
+				return f.items
+					.filter((d) => !project || d.project === project)
+					.filter((d) => a.all || d.status === "open")
+					.map((d) => ({ ...d, elapsedMinutes: elapsedMinutes(d.createdAt, now) }));
+			}
+			case "dispatch_close": {
+				conciergeOnly();
+				const f = this.ledger.strictDispatches();
+				const id = str(a.id);
+				const d = f.items.find((x) => x.id === id);
+				if (!d) throw new Error(`依頼 ${id} がありません`);
+				if (d.status === "closed") return { id, result: "already-closed" };
+				d.status = "closed";
+				d.closedBy = "concierge";
+				d.closedAt = new Date(this.wakeWall()).toISOString();
+				this.ledger.saveDispatches(f);
+				this.ledger.journal(
+					`[${d.project}] ${id} を閉じました（${isCli ? "CLI" : "窓口"}）${str(a.note) ? `: ${str(a.note)}` : ""}`,
+				);
+				return { id, result: "closed" };
 			}
 			case "project_add": {
 				conciergeOnly();
@@ -1431,6 +1509,13 @@ export class Engine {
 		const title = str(a.title);
 		const url = str(a.url);
 		const body = str(a.body);
+		const dispatchId = str(a.dispatch);
+		// 副作用の前に検査する。形式は tool-validation に無いのでここで見る
+		if (dispatchId) {
+			if (!/^D-[1-9][0-9]*$/.test(dispatchId)) throw new Error("dispatch は D-番号の形式で指定してください");
+			if (event !== "info") throw new Error("dispatch は event=info のときだけ使えます");
+			if (!body) throw new Error("dispatch を指定するときは body が必要です");
+		}
 		const gate = GATE_EVENTS[event];
 		let task: Task | null = null;
 		if (issue && event === "phase" && ["done", "blocked", "awaiting-merge"].includes(str(a.phase))) {
@@ -1512,10 +1597,15 @@ export class Engine {
 
 		// それ以外（着手・お知らせ）は台帳にだけ残す。投稿はボードの更新で足りる
 		this.ledger.journal(`[${project}] ${event}: ${title}${issue ? ` (#${issue})` : pr ? ` (PR #${pr})` : ""}`);
-		if (event === "info" && body)
-			await this.post(project, `${title}\n${body}${url ? `\n<${url}>` : ""}`, {
-				heading: { icon: "ℹ️", label: "お知らせ" },
-			});
+		if (event === "info" && body) {
+			const text = `${title}\n${body}${url ? `\n<${url}>` : ""}`;
+			if (dispatchId) {
+				const result = await this.postDispatchInfo(project, dispatchId, text);
+				this.scheduleBoard();
+				return { task: task?.id ?? null, dispatch: { id: dispatchId, result } };
+			}
+			await this.post(project, text, { heading: { icon: "ℹ️", label: "お知らせ" } });
+		}
 		this.scheduleBoard();
 		return { task: task?.id ?? null };
 	}
@@ -1599,18 +1689,15 @@ export class Engine {
 	private async postMergeOnce(project: string, issue: string, pr: string, title: string, pending: boolean) {
 		const p = this.ledger.projects().find((x) => x.name === project);
 		// 投稿後の保存中断・再起動でも二重送信しないよう、投稿を始める前に PR 単位で予約する。
-		const key = createHash("sha256")
-			.update(JSON.stringify([project, p?.repo.toLowerCase(), pr]))
-			.digest("hex");
-		const dir = path.join(this.ledger.dir, "merge-posts");
-		mkdirSync(dir, { recursive: true });
-		const file = path.join(dir, key);
+		const file = this.mergePostFile(project, pr);
+		mkdirSync(path.dirname(file), { recursive: true });
 		try {
 			writeFileSync(file, "claimed\n", { flag: "wx", mode: 0o600 });
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
 			if (readFileSync(file, "utf8") !== "sent\n")
 				this.log("engine: マージ完了の送信結果が不明です。元投稿を確認してください");
+			else this.closeMergedDispatches(project, pr);
 			return;
 		}
 		await this.post(
@@ -1621,6 +1708,264 @@ export class Engine {
 			},
 		);
 		writeFileSync(file, "sent\n");
+		this.closeMergedDispatches(project, pr);
+	}
+
+	/** マージ完了の投稿の予約ファイル。postMergeOnce と依頼の完了判定で同じキーを使う */
+	private mergePostFile(project: string, pr: string) {
+		const p = this.ledger.projects().find((x) => x.name === project);
+		const key = createHash("sha256")
+			.update(JSON.stringify([project, p?.repo.toLowerCase(), pr]))
+			.digest("hex");
+		return path.join(this.ledger.dir, "merge-posts", key);
+	}
+
+	/** マージ完了が実際に送れた（sent）ことの確認 */
+	private mergePostSent(project: string, pr: string) {
+		try {
+			return readFileSync(this.mergePostFile(project, pr), "utf8") === "sent\n";
+		} catch {
+			return false;
+		}
+	}
+
+	// --- 窓口の依頼（dispatch）の完了通知 ---------------------------------------------------------
+
+	private readDispatches(context: string): DispatchFile | null {
+		try {
+			return this.ledger.strictDispatches();
+		} catch (e) {
+			const msg = `engine: 依頼の台帳を読めません（${context}）: ${(e as Error).message}`;
+			if (msg !== this.brokenDispatchesLogged) this.ledger.journal(msg);
+			this.brokenDispatchesLogged = msg;
+			return null;
+		}
+	}
+
+	private dispatchDone(d: Dispatch, text: string) {
+		this.deliver("concierge", text, { kind: "dispatch-done", project: d.project, dispatch: d.id });
+	}
+
+	/** タスクが done に変わったときの、紐づく開いた依頼の扱い。台帳の更新は失敗させない */
+	private dispatchesOnDone(t: Task, source: "manual" | "phase" | "update", note: string) {
+		const f = this.readDispatches(`${t.id} の完了`);
+		if (!f) return;
+		const at = new Date(this.wakeWall()).toISOString();
+		let changed = false;
+		for (const d of f.items) {
+			if (d.status !== "open" || d.taskId !== t.id) continue;
+			changed = true;
+			if (source === "update") {
+				// 窓口が自分で伝える前提で、投稿せずに閉じる
+				d.status = "closed";
+				d.closedBy = "concierge";
+				d.closedAt = at;
+				continue;
+			}
+			d.ledgerDoneAt = at;
+			d.doneNote = note.slice(0, 300);
+			if (t.postMerge !== "confirmed" && t.pr) {
+				if (this.mergePostSent(t.project, t.pr)) {
+					d.status = "closed";
+					d.closedBy = "merge";
+					d.closedAt = at;
+				} else d.mergePr = t.pr;
+			}
+		}
+		if (!changed) return;
+		try {
+			this.ledger.saveDispatches(f);
+		} catch (e) {
+			this.ledger.journal(`engine: 依頼の台帳を保存できません: ${(e as Error).message}`);
+		}
+	}
+
+	/** マージ完了の sent の直後に、その PR のマージを待っていた依頼を閉じる（投稿はしない） */
+	private closeMergedDispatches(project: string, pr: string) {
+		const f = this.readDispatches("マージ完了");
+		if (!f) return;
+		const at = new Date(this.wakeWall()).toISOString();
+		let changed = false;
+		for (const d of f.items) {
+			if (d.status !== "open" || d.project !== project || d.mergePr !== pr) continue;
+			d.status = "closed";
+			d.closedBy = "merge";
+			d.closedAt = at;
+			changed = true;
+		}
+		if (changed) this.ledger.saveDispatches(f);
+	}
+
+	/**
+	 * 依頼の完了投稿を「予約→投稿→確定」で 1 回だけ行う。読みから予約の保存まで await を挟まない。
+	 * restore が真（worker の info）なら失敗で予約前に戻してエラーを返し、偽（保険）なら failed にして再送しない。
+	 * 予約できなければ null（既に投稿済み・閉じ済み）。
+	 */
+	private async postForDispatch(
+		id: string,
+		by: "info" | "engine" | "late",
+		closedBy: DispatchClose | null,
+		text: string,
+		heading: { icon: string; label: string; issue?: string },
+	): Promise<"posted" | null> {
+		const f = this.ledger.strictDispatches();
+		const d = f.items.find((x) => x.id === id);
+		if (!d) return null;
+		const prev = structuredClone(d);
+		const token = randomUUID();
+		const at = new Date(this.wakeWall()).toISOString();
+		d.post = { by, state: "claimed", token, claimedAt: at };
+		if (closedBy) {
+			d.status = "closed";
+			d.closedBy = closedBy;
+			d.closedAt = at;
+		}
+		this.ledger.saveDispatches(f);
+		this.postingDispatches.add(token);
+		const restore = by !== "engine";
+		try {
+			await this.post(d.project, text, { heading });
+		} catch (e) {
+			this.postingDispatches.delete(token);
+			const g = this.readDispatches("投稿の失敗");
+			const cur = g?.items.find((x) => x.id === id);
+			if (g && cur && cur.post?.token === token) {
+				if (restore) g.items[g.items.indexOf(cur)] = prev;
+				else cur.post = { ...cur.post, state: "failed" };
+				this.ledger.saveDispatches(g);
+			}
+			if (restore) throw e;
+			this.ledger.journal(`[${d.project}] ${id} の完了通知の送信失敗。元投稿を確認してください`);
+			this.dispatchDone(
+				d,
+				`${id}（${d.project}）の完了通知を engine が投稿しようとして失敗しました。Discord を確かめてください`,
+			);
+			return null;
+		}
+		this.postingDispatches.delete(token);
+		const g = this.readDispatches("投稿の確定");
+		const cur = g?.items.find((x) => x.id === id);
+		if (g && cur && cur.post?.token === token) {
+			cur.post = { ...cur.post, state: "sent", sentAt: new Date(this.wakeWall()).toISOString() };
+			this.ledger.saveDispatches(g);
+		}
+		const what =
+			by === "info"
+				? "worker が完了を Discord に投稿しました。重ねて投稿しないでください"
+				: by === "late"
+					? "閉じていた依頼に worker の完了通知が届いたので投稿しました"
+					: "worker の完了通知が無かったため engine が完了を投稿しました。重ねて投稿しないでください";
+		this.dispatchDone(d, `${id}（${d.project}）は${what}`);
+		return "posted";
+	}
+
+	/** worker の info（--dispatch）。照合できなくても投稿は行う（取りこぼし優先） */
+	private async postDispatchInfo(project: string, id: string, text: string) {
+		const heading = { icon: "ℹ️", label: "お知らせ" };
+		const f = this.readDispatches(`${id} の info`);
+		const d = f?.items.find((x) => x.id === id);
+		if (!f || !d || d.project !== project) {
+			this.ledger.journal(`[${project}] dispatch ${id}: 照合できません${d ? `（依頼の project=${d.project}）` : ""}`);
+			await this.post(project, text, { heading });
+			return "unknown";
+		}
+		let by: "info" | "late";
+		if (d.post && d.post.state !== "failed") {
+			this.ledger.journal(`[${project}] dispatch ${id}: 完了は知らせ済みのため投稿しません`);
+			return "already-closed";
+		}
+		if (d.status === "open" && !d.post) by = "info";
+		else by = "late";
+		await this.postForDispatch(id, by, by === "info" ? "info" : null, text, heading);
+		return by === "info" ? "closed" : "late-posted";
+	}
+
+	/** 周期処理: 中断の後始末・保険の投稿・未完了の依頼の一覧 */
+	async dispatchTick() {
+		if (this.workController.signal.aborted) return;
+		let f = this.readDispatches("巡回");
+		if (!f) return;
+		const nowMs = this.wakeWall();
+		const at = new Date(nowMs).toISOString();
+		let changed = false;
+		// 予約の保存後に engine が落ちた投稿は、届いたか不明なので再送しない
+		for (const d of f.items) {
+			if (d.post?.state !== "claimed" || this.postingDispatches.has(d.post.token)) continue;
+			d.post = { ...d.post, state: "unknown" };
+			changed = true;
+			this.ledger.journal(`[${d.project}] ${d.id} の完了通知は送信結果が不明です。元投稿を確認してください`);
+			this.dispatchDone(d, `${d.id}（${d.project}）の完了通知は送信結果が不明です。Discord を確かめてください`);
+		}
+		const due: string[] = [];
+		for (const d of f.items) {
+			if (d.status !== "open" || !d.ledgerDoneAt) continue;
+			if (d.mergePr && this.mergePostSent(d.project, d.mergePr)) {
+				d.status = "closed";
+				d.closedBy = "merge";
+				d.closedAt = at;
+				changed = true;
+				continue;
+			}
+			const wait = d.mergePr ? MERGE_WAIT_MINUTES : INSURANCE_GRACE_MINUTES;
+			if (elapsedMinutes(d.ledgerDoneAt, nowMs) >= wait) due.push(d.id);
+		}
+		if (changed) this.ledger.saveDispatches(f);
+		for (const id of due) {
+			if (this.workController.signal.aborted) return;
+			const g = this.readDispatches("保険の投稿");
+			const d = g?.items.find((x) => x.id === id);
+			if (!d || d.status !== "open" || d.post) continue;
+			const t = this.ledger.task(d.taskId);
+			const repo = this.ledger.projects().find((x) => x.name === d.project)?.repo;
+			const url = d.mergePr
+				? repo
+					? `https://github.com/${repo}/pull/${d.mergePr}`
+					: ""
+				: repo && t?.issue
+					? `https://github.com/${repo}/issues/${t.issue}`
+					: "";
+			const text = [
+				`${t?.title || d.text.slice(0, 40)} が完了しました（依頼 ${d.id}）`,
+				d.doneNote,
+				d.mergePr ? `PR #${d.mergePr}（マージ完了の通知は確認できていません）` : "",
+				"（worker の完了通知が無かったため、台帳の完了から engine が知らせています）",
+				url ? `<${url}>` : "",
+			]
+				.filter(Boolean)
+				.join("\n");
+			await this.postForDispatch(d.id, "engine", "engine", text, {
+				icon: "ℹ️",
+				label: "お知らせ",
+				...(t?.issue ? { issue: t.issue } : {}),
+			});
+		}
+		f = this.readDispatches("滞留の一覧");
+		if (!f || this.workController.signal.aborted) return;
+		const ms = (this.config.dispatch?.overdueMinutes ?? 30) * 60_000;
+		const overdue = f.items.filter(
+			(d) => d.status === "open" && !d.ledgerDoneAt && nowMs - Date.parse(d.createdAt) >= ms,
+		);
+		if (!overdue.length) return;
+		const ids = overdue.map((d) => d.id);
+		const last = f.overdue;
+		if (last) {
+			const same = last.ids.length === ids.length && last.ids.every((x, i) => x === ids[i]);
+			if (same || nowMs - Date.parse(last.sentAt) < ms) return;
+		}
+		const minutes = this.config.dispatch?.overdueMinutes ?? 30;
+		const lines = overdue.map((d) => {
+			const t = d.taskId ? this.ledger.task(d.taskId) : null;
+			const ref = [d.taskId, t?.issue ? `#${t.issue}` : ""].filter(Boolean).join("・");
+			return `- ${d.id} [${d.project}] ${ref ? `${ref} ` : ""}${d.text.slice(0, 60)}（${elapsedMinutes(d.createdAt, nowMs)} 分）`;
+		});
+		this.deliver(
+			"concierge",
+			`完了通知が出ていない依頼が ${overdue.length} 件あります（${minutes} 分以上）:\n${lines.join("\n")}\nworker の状況を task_get で確かめ、必要ならユーザーに伝えてください。済んでいれば dispatch_close で閉じられます`,
+			{ kind: "dispatch-overdue", project: overdue[0]?.project ?? "" },
+		);
+		f.overdue = { ids, sentAt: at };
+		this.ledger.saveDispatches(f);
+		this.ledger.journal(`engine: 未完了の依頼 ${ids.join(",")} を窓口へ知らせました`);
 	}
 
 	// --- harness-phase の遷移直後の強制整理 ---------------------------------------------------------
@@ -1885,7 +2230,7 @@ export class Engine {
 			note || undefined,
 		);
 		if (source !== "update" || Object.keys(input).some((k) => k !== "next")) this.bump(t.project);
-		if (old.status !== "done" && t.status === "done") await this.onTaskDone(t);
+		if (old.status !== "done" && t.status === "done") await this.onTaskDone(t, source, note);
 		this.scheduleBoard();
 		return t;
 	}
@@ -1978,7 +2323,8 @@ export class Engine {
 		return { attention: a.id, delivery };
 	}
 
-	private async onTaskDone(t: Task) {
+	private async onTaskDone(t: Task, source: "manual" | "phase" | "update", note: string) {
+		this.dispatchesOnDone(t, source, note);
 		const closed = this.ledger.resolveAttentionForTask(t.id, "（完了）");
 		const st = this.ledger.state();
 		this.ledger.saveState({ doneSinceRetro: st.doneSinceRetro + 1 });

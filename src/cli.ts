@@ -324,6 +324,8 @@ async function cmdStart() {
 	// Codex の終了検知は仕事判定（gh）や 15 分周期から独立して 30 秒おきに行う
 	const codex = () => engine?.codexWakeTick().catch(() => log("engine: Codex 終了の巡回に失敗しました"));
 	timers.push(setTimeout(codex, 30_000), setInterval(codex, 30_000));
+	const dispatchWatch = () => engine?.dispatchTick().catch(() => log("engine: 依頼の巡回に失敗しました"));
+	timers.push(setTimeout(dispatchWatch, 35_000), setInterval(dispatchWatch, 60_000));
 	timers.push(
 		setInterval(() => {
 			engine?.writeStatus();
@@ -587,6 +589,7 @@ async function cmdNotify(flags: Record<string, string | boolean>) {
 		"phase",
 		"from_phase",
 		"transition_id",
+		"dispatch",
 	]) {
 		if (typeof flags[k] === "string") args[k] = flags[k];
 	}

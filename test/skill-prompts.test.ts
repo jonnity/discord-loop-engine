@@ -1812,3 +1812,23 @@ test("#126: Phase 7 は版上げ PR からタグ push・ビルド確認・公開
 		assert.ok(section.includes(phrase), phrase);
 	assert.ok(cycle.includes("`--release-tag <タグ>` を付ける"), "5-4 に --release-tag");
 });
+
+test("T12: 窓口の依頼の完了通知の手順が worker と窓口のスキルに書かれている", () => {
+	const read = (name: string) => readFileSync(new URL(`../skills/${name}/SKILL.md`, import.meta.url), "utf8");
+	const loop = read("issue-loop");
+	const cycle = read("issue-cycle");
+	const concierge = read("concierge");
+	for (const text of [loop, cycle]) assert.match(text, /harness-notify --event info --dispatch/);
+	for (const word of ["マージだけなら出さない", 'postMerge:"pending"', "照合できませんでした"])
+		assert.ok(loop.includes(word), word);
+	assert.ok(cycle.includes("dispatches_list"));
+	for (const word of [
+		"報告を約束したら",
+		"ScheduleWakeup",
+		"dispatches_list",
+		"dispatch_close",
+		"dispatch-overdue",
+		"dispatch-done",
+	])
+		assert.ok(concierge.includes(word), word);
+});

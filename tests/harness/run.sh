@@ -71,6 +71,14 @@ check "notify: 設定が無くても --repo からプロジェクト名" '[ "$(j
 check "notify: URL 無しは拒否" '[ $? -eq 2 ]'
 (cd "$PROJ" && "$BIN/harness-notify" --event nope --title t --url https://e.x --dry-run) >/dev/null 2>&1
 check "notify: 不明な種別は拒否" '[ $? -eq 2 ]'
+for bad in "--event merged --dispatch D-3" "--event info --dispatch abc" "--event info --dispatch D-0"; do
+	# shellcheck disable=SC2086
+	(cd "$PROJ" && "$BIN/harness-notify" $bad --title t --url https://e.x --dry-run) >/dev/null 2>&1
+	check "notify: --dispatch の不正は拒否（$bad）" '[ $? -eq 2 ]'
+done
+dry="$(cd "$PROJ" && "$BIN/harness-notify" --event info --title t --url https://e.x --dry-run)"
+dry_d="$(cd "$PROJ" && "$BIN/harness-notify" --event info --dispatch D-3 --title t --url https://e.x --dry-run)"
+check "notify: --dispatch があっても dry-run の payload は変わらない" '[ "$(jq -S "del(.embeds[0].timestamp)" <<<"$dry")" = "$(jq -S "del(.embeds[0].timestamp)" <<<"$dry_d")" ]'
 
 (cd "$PROJ" && "$BIN/harness-notify" --event info --title t --url https://e.x) >/dev/null 2>&1
 check "notify: webhook 未設定は既定で失敗(3)" '[ $? -eq 3 ]'

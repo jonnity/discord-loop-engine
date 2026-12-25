@@ -347,7 +347,7 @@ PR の CI が失敗したら（購読イベント、または tick ごとの `gh
       `<!-- harness:note source=discord -->` 付きでコメントしてから Phase 2 へ（遅れて届いたとき、最新の `harness:gate phase=interview` より後に `<!-- harness:note` のコメントが既にあれば、台帳確認で処理済みなので二重に作らない）（GitHub を正本に保つ。
       この印があるので `harness-inbox` は二重に拾わない）
     - `meta.kind=blocked` → 書かれた指示に従って再開する（遅れて届いたとき、その Issue が既に harness:blocked でない、または A の resolvedAt より後に報告コメントや phase の変化があれば、台帳確認で処理済みなので二重に実行しない）
-  - `meta.from=concierge`（窓口からの依頼）: 優先順位の変更・特定 Issue の着手など。従う。窓口に『#n の承認依頼を出し直して』と頼む案内から届いた依頼なら、対象 Issue/PR/WT・依頼内容・現 head・humanChecks を確認し、Phase 5-4 の harness-phase で新 A を発行してその回答を待つ。既にマージ済みなら再依頼せず片付ける
+  - `meta.from=concierge`（窓口からの依頼）: 優先順位の変更・特定 Issue の着手など。従う。`meta.dispatch`（D-番号）付きの依頼で、求められた成果がマージ以外（タグ・公開・反映・調査結果など）なら、成果を確かめた直後に `harness-notify --event info --dispatch <D-番号> --title "<件名>" --url <成果の URL> --body "<何が終わったか・確認先>"` を 1 回だけ出す（`--project` は付けない）。成果がマージだけなら出さない（engine がマージ完了を知らせる）。マージ後に公開などの残作業がある依頼は、Phase 5-4 の `postMerge:"pending"` を必ず登録する。stderr に『照合できませんでした』が出たら `dispatches_list` で D-番号とプロジェクトを確かめ、窓口に report で伝える（info を出し直さない）。成果を出せない・取り下げるときは info を出さず、理由を report の note と blocked で残す。/clear の後は `dispatches_list` で自分の開いた依頼を確かめる。窓口に『#n の承認依頼を出し直して』と頼む案内から届いた依頼なら、対象 Issue/PR/WT・依頼内容・現 head・humanChecks を確認し、Phase 5-4 の harness-phase で新 A を発行してその回答を待つ。既にマージ済みなら再依頼せず片付ける
   - `meta.kind=rules`（仮ルール）: 以後の作業で守る。起動時にも届く
 - **うまくいかなかったことは `learning_add` で記録する**（CI 失敗・レビュー NG・人の NG・Codex が止まった・
   マージ後に見つかった漏れ）。自己改善の材料になる。`tag` は `ci-red` / `review-ng` / `user-ng` / `stall` /
