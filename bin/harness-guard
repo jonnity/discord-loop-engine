@@ -11,6 +11,8 @@
 #   - harness:* ラベルの直接操作（queued / priority 以外）→ harness-phase を使う
 #     （直接付けると「人間ゲートのラベル ⇔ Discord 通知済み」が崩れるため）
 #   - gh pr merge の直接実行 → harness-merge を使う（承認記録・CI 確認・完了通知を通すため）
+#   - release.tagPattern を宣言したプロジェクトでは、タグの直接操作（refs/tags/ の push・--tags・tag 作成削除・update-ref）と
+#     gh release / gh api の書き込み → harness-release を使う（入口の後ろに連結したものも止める）
 #   - git add -f / --force → ignore 対象のローカル状態を force-add した事故（oogiri-doc #798）の再発防止
 #   - Discord webhook への直接 curl → harness-notify を使う（プロジェクト名・リンクの書式を揃えるため）
 #   - Codex の対象フラグ、codex exec、tmux new-window からの直接起動 → harness-codex start を使う
@@ -134,6 +136,28 @@ deny_codex() {
 		deny "Codex の直接起動（$codex_reason）を止めました。harness-codex start を使ってください。"
 	fi
 }
+
+# タグ規則（release.tagPattern を宣言したプロジェクトだけ）。harness-* を通す分岐より前に置く。
+# 後ろに置くと harness-release … ; git push origin :refs/tags/v1 のような連結が素通りするため。
+# 判定は分割した各コマンドの実行ファイルとサブコマンドで行う（引用符の中の本文では止めない）。
+# 宣言が不正な形式なら node 側が skip を返し、規則全体を飛ばす（engine と同じ fail closed）。解析不能は通す。
+guard_release() {
+	local pattern="$1" verdict
+	verdict="$(printf '%s' "$input" | node "$SCRIPT_DIR/../src/harness-guard-release.ts" "$pattern" 2>/dev/null)" || return 0
+	case "$verdict" in
+	tag-push | tag-ref)
+		deny "タグの直接操作は禁止です。タグの push は harness-release <issue> --tag <tag> を使ってください（承認依頼に明記したタグだけを照合して push します）。失敗したタグの削除は人が行います。本文中の語で止まった場合は、本文をファイル経由（-F / --body-file / --comment-file）で渡してください。"
+		;;
+	release-write | api-write)
+		deny "Release とタグの書き込みは禁止です。公開は CI が行います。確認は gh release view を使ってください。"
+		;;
+	esac
+	return 0
+}
+tag_pattern="$(jq -r '.release.tagPattern | strings' "$CONFIG" 2>/dev/null || true)"
+if [ -n "$tag_pattern" ]; then
+	guard_release "$tag_pattern"
+fi
 
 # harness スクリプト自身の呼び出しは通す（中で gh を叩くのはスクリプトの責務）
 first="$(printf '%s' "$cmd" | awk '{print $1}')"

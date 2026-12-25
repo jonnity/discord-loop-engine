@@ -18,6 +18,7 @@ import {
 import { modelArgs, readModelConfig, resolveModels } from "./harness-models.ts";
 import type { Ledger, Project } from "./ledger.ts";
 import type { RefreshCoverage } from "./refresh.ts";
+import { releaseTagPattern, workerSettingsJson } from "./release.ts";
 import { type SessionTarget, shq } from "./supervisor.ts";
 
 import { resolveWorktreeRoot } from "./worktrees.ts";
@@ -76,6 +77,11 @@ export function permissionModeArgs(mode: WorkerPermissionMode | null, extraArgs:
 	return given ? [] : ["--permission-mode", mode];
 }
 
+// extraArgs で --settings を指定済みなら足さない（二重に渡した場合の合流は CLI の実装次第のため）
+export function settingsArgs(json: string, extraArgs: string[]): string[] {
+	return extraArgs.some((a) => a === "--settings" || a.startsWith("--settings=")) ? [] : ["--settings", json];
+}
+
 export const RESERVED_NAMES = ["concierge", "engine"];
 
 // 無人の worker が調べ物で止まらないよう、読むだけのコマンドは確認なしで通す
@@ -118,6 +124,10 @@ const HARNESS_COMMANDS = [
 	// 読み取り専用の check / status
 	"harness-codex-status",
 ];
+
+// release.tagPattern を宣言したプロジェクトにだけ渡す許可。タグの push は harness-release の入口だけを通し、
+// 公開は CI が行うので gh release は読取りだけ。HARNESS_COMMANDS には入れない（未宣言では出さない）
+const RELEASE_COMMANDS = ["harness-release", "gh release view", "gh release list"];
 
 // サブコマンド単位で許可するもの。harness-codex は start と stop だけで、引数（窓名・worktree・依頼ファイル）と
 // 窓の所有はラッパーが検証する。Why not `Bash(harness-codex:*)`: 将来足されるサブコマンドまで無条件に通ってしまう
@@ -289,6 +299,7 @@ export function sessionTargets(cfg: Config, projects: Project[], ledger?: Ledger
 			const fromProfile = Array.isArray(profile?.permissions)
 				? (profile.permissions as unknown[]).filter((x): x is string => typeof x === "string")
 				: [];
+			const release = releaseTagPattern(profile);
 			const ready = ledger ? ledger.isReady(p) : true;
 			const initialPrompt = native
 				? (p.initialPrompt ?? "")
@@ -347,12 +358,15 @@ export function sessionTargets(cfg: Config, projects: Project[], ledger?: Ledger
 								...modelArgs(models.values.tick, cfg.worker.extraArgs),
 								// Why not 末尾: --allowedTools は可変長で、後ろに置くと規則の続きとして読まれる恐れがある
 								...permissionModeArgs(permissionMode, cfg.worker.extraArgs),
+								// 分類器に回った harness-merge / harness-release を、入口経由に限って許す趣旨を渡す
+								...(native ? [] : settingsArgs(workerSettingsJson(p.name, release), cfg.worker.extraArgs)),
 								...channelArgs,
 								"--allowedTools",
 								DLE_TOOLS_RULE,
 								// ハーネスの入口は確認なしで通す（離席中にここで止まらないように）。どれもガード付きで、
 								// harness-merge は人の承認記録が無ければマージしない。native では使わないので渡さない
 								...(native ? [] : [...HARNESS_COMMANDS, ...HARNESS_SUBCOMMANDS].map((c) => `Bash(${c}:*)`)),
+								...(!native && release.state === "declared" ? RELEASE_COMMANDS.map((c) => `Bash(${c}:*)`) : []),
 								...READ_ONLY_COMMANDS.map((c) => `Bash(${c}:*)`),
 								...fromProfile,
 								...(p.allow ?? []),

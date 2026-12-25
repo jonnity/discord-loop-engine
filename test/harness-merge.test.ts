@@ -7,6 +7,7 @@ import {
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
+	realpathSync,
 	rmSync,
 	symlinkSync,
 	writeFileSync,
@@ -1559,6 +1560,27 @@ test("T18: 拒否時は beforeMerge・harness-phase done・merge が走らない
 		rmSync(s.dir, { recursive: true, force: true });
 	}
 });
+test("#126: beforeMerge は worktree があればそこで、無ければ呼び出し時の cwd で実行する", async () => {
+	for (const withWorktree of [true, false]) {
+		const s = await plainFixture();
+		try {
+			const worktree = path.join(s.dir, "worktrees", "issue-3");
+			// fixture が作っていることがあるので、無い場合は消してから確かめる
+			if (withWorktree) mkdirSync(worktree, { recursive: true });
+			else rmSync(worktree, { recursive: true, force: true });
+			const record = path.join(s.dir, "hook-pwd");
+			const config = JSON.parse(readFileSync(String(s.env.HARNESS_CONFIG), "utf8"));
+			config.hooks.beforeMerge = [`pwd -P > ${record}`];
+			writeFileSync(String(s.env.HARNESS_CONFIG), JSON.stringify(config));
+			const r = await s.call("harness-merge", ["3"]);
+			assert.equal(r.code, 0, r.stderr);
+			const expected = withWorktree ? realpathSync(worktree) : realpathSync(s.dir);
+			assert.equal(readFileSync(record, "utf8").trim(), expected);
+		} finally {
+			rmSync(s.dir, { recursive: true, force: true });
+		}
+	}
+});
 test("T19: CI 赤・mergeable でないときは先にそちらで拒否し、検査は取得しない", async () => {
 	await withRequired(
 		req,
@@ -1637,6 +1659,125 @@ test("自動反映: 起動に失敗してもマージ済みなので harness-mer
 		// 別ブランチへのマージは対象外で、何も出さない
 		const other = await s.call("harness-merge", ["3", "--pr", "9"], { PR_BASE: "develop" });
 		assert.doesNotMatch(other.stderr, /開始できませんでした/);
+	} finally {
+		rmSync(s.dir, { recursive: true, force: true });
+	}
+});
+
+// ---- #126: harness-phase awaiting-merge --release-tag ----
+const releaseArgs = [...args, "--release-tag", "v1.2.3"];
+const RELEASE_LINE_TEXT = "リリース: マージ後にタグ `v1.2.3` を push して公開します（公開は CI）";
+// タグの有無を確かめられるよう、s.dir を origin を持つ git リポジトリにする
+function releaseSetup(tagPattern: unknown) {
+	const s = setup();
+	const bare = path.join(s.dir, "origin.git");
+	execFileSync("git", ["init", "-q", "--bare", bare]);
+	execFileSync("git", ["init", "-q", s.dir]);
+	execFileSync("git", ["-C", s.dir, "remote", "add", "origin", bare]);
+	const config = JSON.parse(readFileSync(String(s.env.HARNESS_CONFIG), "utf8"));
+	if (tagPattern !== undefined) config.release = { tagPattern };
+	writeFileSync(String(s.env.HARNESS_CONFIG), JSON.stringify(config));
+	return { ...s, bare };
+}
+const nothingPosted = (s: ReturnType<typeof releaseSetup>) => {
+	assert.equal(existsSync(path.join(s.dir, "gh-state.json")) ? s.state().comments.length : 0, 0, "PR にコメントしない");
+	assert.equal(existsSync(s.env.CURL_ARGS), false, "通知しない");
+};
+
+test("#126: --release-tag は宣言・一致のとき、承認依頼の本文と Discord の要約の末尾に固定の 1 行を足す", async () => {
+	const s = releaseSetup("v*");
+	try {
+		const r = await s.call("harness-phase", releaseArgs);
+		assert.equal(r.code, 0, r.stderr);
+		const body = String(s.state().comments[0].body);
+		assert.ok(body.includes(`\n\n${RELEASE_LINE_TEXT}\n`), body);
+		assert.ok(readFileSync(s.env.CURL_ARGS, "utf8").includes(RELEASE_LINE_TEXT), "Discord の要約にも入る");
+	} finally {
+		rmSync(s.dir, { recursive: true, force: true });
+	}
+});
+
+test("#126: --release-tag は、未宣言・不一致・既存タグ・不正な宣言では何も投稿・通知しない", async () => {
+	for (const [pattern, tag, code] of [
+		[undefined, "v1.2.3", 2],
+		[null, "v1.2.3", 2],
+		["*", "v1.2.3", 2],
+		["v*", "w1.2.3", 2],
+		["v*", "v1.2.3", 1],
+	] as const) {
+		const s = releaseSetup(pattern);
+		try {
+			if (code === 1) {
+				execFileSync("git", [
+					"-C",
+					s.dir,
+					"-c",
+					"user.email=t@e.x",
+					"-c",
+					"user.name=t",
+					"commit",
+					"-q",
+					"--allow-empty",
+					"-m",
+					"x",
+				]);
+				execFileSync("git", ["-C", s.dir, "push", "-q", "origin", "HEAD:refs/tags/v1.2.3"]);
+			}
+			const r = await s.call("harness-phase", [...args, "--release-tag", tag]);
+			assert.equal(r.code, code, `${String(pattern)} ${tag}: ${r.stderr}`);
+			nothingPosted(s);
+		} finally {
+			rmSync(s.dir, { recursive: true, force: true });
+		}
+	}
+});
+
+test("#126: 宣言したプロジェクトで --release-tag なしの手書きのリリース行は拒否する。OFF（未宣言）は従来どおり通す", async () => {
+	const forged = ["--comment", `理由: x\n\n${RELEASE_LINE_TEXT}`];
+	const declared = releaseSetup("v*");
+	try {
+		const r = await declared.call("harness-phase", ["3", "awaiting-merge", "--pr", "5", ...forged]);
+		assert.equal(r.code, 2, r.stderr);
+		nothingPosted(declared);
+	} finally {
+		rmSync(declared.dir, { recursive: true, force: true });
+	}
+	const off = releaseSetup(undefined);
+	try {
+		const r = await off.call("harness-phase", ["3", "awaiting-merge", "--pr", "5", ...forged]);
+		assert.equal(r.code, 0, r.stderr);
+		assert.ok(String(off.state().comments[0].body).includes(RELEASE_LINE_TEXT));
+	} finally {
+		rmSync(off.dir, { recursive: true, force: true });
+	}
+});
+
+test("#126: tagPattern の宣言が不正なら、手書きのリリース行も拒否せず未宣言と同じに通す", async () => {
+	for (const pattern of ["*", "v[", ""]) {
+		const s = releaseSetup(pattern);
+		try {
+			const r = await s.call("harness-phase", [
+				"3",
+				"awaiting-merge",
+				"--pr",
+				"5",
+				"--comment",
+				`理由: x\n\n${RELEASE_LINE_TEXT}`,
+			]);
+			assert.equal(r.code, 0, `${pattern}: ${r.stderr}`);
+		} finally {
+			rmSync(s.dir, { recursive: true, force: true });
+		}
+	}
+});
+
+test("#126: OFF（未宣言）でフラグなしの本文・要約は従来どおり（リリース行を足さない）", async () => {
+	const s = releaseSetup(undefined);
+	try {
+		const r = await s.call("harness-phase", args);
+		assert.equal(r.code, 0, r.stderr);
+		assert.doesNotMatch(String(s.state().comments[0].body), /リリース: マージ後に/);
+		assert.doesNotMatch(readFileSync(s.env.CURL_ARGS, "utf8"), /リリース: マージ後に/);
 	} finally {
 		rmSync(s.dir, { recursive: true, force: true });
 	}

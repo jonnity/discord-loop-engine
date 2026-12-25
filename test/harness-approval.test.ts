@@ -286,3 +286,23 @@ test("T3: 実際に落ちた本文 A-412 ok（…）/ A-413 OK（…）は回答
 		resolvedAt: record.resolvedAt,
 	});
 });
+
+test("R-label: requireAwaitingLabel を省くと従来どおりラベル必須、false ならラベル無しでも gate を得る", () => {
+	const input = {
+		issue: "3",
+		head,
+		login: "bot",
+		owners: ["owner"],
+		comments: [request()],
+		reviews: [],
+		labels: [],
+		prUrl: "https://github.com/example/project/pull/5",
+	};
+	const normal = evaluateApproval(input);
+	assert.equal(normal.status, "missing-notify");
+	assert.equal(normal.requestInactive, true);
+	const merged = evaluateApproval({ ...input, requireAwaitingLabel: false });
+	assert.equal(merged.status, "ready");
+	assert.equal(merged.gate?.attention, "A-12");
+	assert.equal(merged.requestInactive, undefined);
+});

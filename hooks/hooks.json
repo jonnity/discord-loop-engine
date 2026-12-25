@@ -1,5 +1,5 @@
 {
-	"description": "discord-loop-engine: worker の Bash で停止命令、引数の引用外にある停止語、対応する入口の静的なシェル本文と tmux 命令列を検査し、開始時に停止操作の指示を渡す。ハーネスの入口（harness-phase / harness-merge / harness-notify）の迂回も止める",
+	"description": "discord-loop-engine: worker の Bash で停止命令、引数の引用外にある停止語、対応する入口の静的なシェル本文と tmux 命令列を検査し、開始時に停止操作の指示を渡す。ハーネスの入口（harness-phase / harness-merge / harness-notify）の迂回も止める。release.tagPattern を宣言したプロジェクトでは、タグの直接操作と gh release の書き込みも止める（harness-release を使う）",
 	"hooks": {
 		"PreToolUse": [
 			{

@@ -45,6 +45,7 @@ channel/・src/・.mcp.json・templates/ の変更も対象にします。`.mcp.
 
 manifest が存在する構成では marketplace entry だけを上げても更新に効きません。公式は version の二重定義を避けることを推奨していますが、既存の二重定義を維持する間は両値を同期します。
 `package.json` / `package-lock.json` の版と `PROTOCOL_VERSION` はプラグインの版に連動させません。通信の取り決めの変更は従来の protocol 更新規約に従います。タグや GitHub Release の作成は必須にしません。
+このリポジトリは `release.tagPattern` を宣言していないので、worker の `harness-release`（タグの push）は使えません（終了 3）。タグを使う運用にする場合は別 Issue で合意してください。
 
 対象コードがマージ済みでも版更新が配布されるまで、通常 update で新内容が届くとは案内しません。必要な利用者は README の再インストール手順で内容を確認します。
 

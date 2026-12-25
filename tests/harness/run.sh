@@ -461,6 +461,71 @@ check "guard: 空コミットを止める" '[ "$(guard "git commit --allow-empty
 check "guard: 通常のコミットは通す" '[ "$(guard "git commit -m fix")" = 0 ]'
 check "guard: 通常の gh は通す" '[ "$(guard "gh pr view 5 --json url")" = 0 ]'
 
+# --- guard のタグ規則（release.tagPattern を宣言したプロジェクトだけ。#126）---------
+# 設定ごとに HARNESS_CONFIG を切り替えて、同じコマンド列の結果を比べる
+guard_rel() { jq -nc --arg c "$2" '{tool_input:{command:$c}}' | HARNESS_CONFIG="$1" "$BIN/harness-guard" >/dev/null 2>&1; echo $?; }
+REL_CFG="$TMP/rel-declared.json"
+echo '{ "project": "p", "release": { "tagPattern": "v*" } }' >"$REL_CFG"
+rel_block=(
+	'git push --tags'
+	'git push --follow-tags origin main'
+	'git push origin refs/tags/x'
+	'git push origin :refs/tags/v1'
+	'git push --delete origin refs/tags/v1'
+	'git -C /tmp/r push origin refs/tags/v1'
+	'git tag v1.2.3'
+	'git tag -a v1.2.3 -m x'
+	'git tag -d v1'
+	'git tag -f v1'
+	'gh release create v1'
+	'gh release delete v1'
+	'gh api -X DELETE repos/o/r/git/refs/tags/v1'
+	'git update-ref refs/tags/v9 HEAD'
+	'git update-ref -d refs/tags/v9'
+	'git push origin tag v9'
+	'(cd /tmp/r && git push --tags)'
+	'harness-release 3 --tag v1.2.3 --attention A-1; git push origin :refs/tags/v1.2.3'
+	'harness-merge 3 && git tag -d v1'
+	'harness-phase 3 blocked --comment-file x | gh release delete v1'
+)
+rel_pass=(
+	'git push origin fix/issue-3'
+	'git push -u origin fix/issue-3'
+	'git push origin vendor-x'
+	'git push -u origin v-next'
+	'git push origin HEAD:v2-branch'
+	'harness-release 3 --tag v1.2.3 --attention A-1'
+	'gh release view v1'
+	'git tag'
+	"git tag -l 'v*'"
+	'git tag --points-at HEAD'
+	'git commit -m "docs: git tag の手順"'
+	'gh pr create --body "see gh release create docs"'
+	'git fetch --tags && git push -u origin fix/issue-3'
+	'harness-phase 3 blocked --comment-file x --summary "git push origin :refs/tags/v1 を人が実行"'
+)
+for c in "${rel_block[@]}"; do
+	check "guard release: 宣言ありで止める: $c" '[ "$(guard_rel "$REL_CFG" "$c")" = 2 ]'
+done
+for c in "${rel_pass[@]}"; do
+	check "guard release: 宣言ありでも通す: $c" '[ "$(guard_rel "$REL_CFG" "$c")" = 0 ]'
+done
+# 不正な宣言は未宣言と同じ（規則を飛ばす）。OFF（未宣言）は origin/main と同じく全部通る
+for bad in '"*"' '""' '"v["' '123'; do
+	echo "{ \"project\": \"p\", \"release\": { \"tagPattern\": $bad } }" >"$TMP/rel-bad.json"
+	for c in "${rel_block[@]}"; do
+		check "guard release: 不正な宣言 $bad は未宣言と同じ: $c" '[ "$(guard_rel "$TMP/rel-bad.json" "$c")" = 0 ]'
+	done
+done
+echo '{ "project": "p", "release": { "tagPattern": null } }' >"$TMP/rel-null.json"
+echo '{ "project": "p" }' >"$TMP/rel-none.json"
+for cfgf in "$TMP/rel-null.json" "$TMP/rel-none.json"; do
+	for c in "${rel_block[@]}" "${rel_pass[@]}"; do
+		check "guard release: OFF（未宣言）は規則を飛ばす: $c" '[ "$(guard_rel "$cfgf" "$c")" = 0 ]'
+	done
+done
+check "guard release: 未宣言でも既存の PR マージ禁止は働く" '[ "$(guard_rel "$TMP/rel-none.json" "gh pr merge 5")" = 2 ]'
+
 guard_capture() {
 	local command_text="$1"
 	shift
@@ -881,7 +946,7 @@ merge99_case() (
 	cp gh-state.json before.json || return 1
 	jq --argjson required_enabled "$required_enabled" --arg name "$merge_name" --argjson data "$data" '
 		if $required_enabled then .merge.requiredChecks=[$name] else del(.merge) end
-		| .hooks.beforeMerge = (if $data.hookFail then ["false"] else ["echo beforeMerge > hook-marker"] end)' 		"$merge99_base/harness.json" > harness.json || return 1
+		| .hooks.beforeMerge = (if $data.hookFail then ["false"] else ["echo beforeMerge > \"$CLAUDE_PROJECT_DIR/hook-marker\""] end)' 		"$merge99_base/harness.json" > harness.json || return 1
 	: > events
 	case "$mode" in
 		ci|both)
